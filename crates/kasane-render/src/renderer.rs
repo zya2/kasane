@@ -723,7 +723,92 @@ fn apply_shadow_jobs(out: &mut Frame, receiver_mask: &[f32], jobs: &[ShadowJob])
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+
+/// Distance-linked haze amount for a layer whose centre is at
+/// `centre_world` (v0.10): the first enabled 大気遠近 effect
+/// with 距離連動 on gives
+/// `霞み量 + 距離霞み * (distance - 基準距離) / 1000`, clamped
+/// to 0..1. None when no such effect (authored amount used).
+fn distance_fog_amount(
+    layer: &Layer,
+    t: f64,
+    camera: &CameraBasis,
+    centre_world: Vec3,
+) -> Option<f64> {
+    let effect = layer.effects.iter().find(|e| {
+        e.enabled && e.kind == EffectKind::AtmosphericFog && e.param_at(5, t) >= 0.5
+    })?;
+    let distance = camera.to_camera(centre_world).z;
+    let amount = effect.param_at(0, t)
+        + effect.param_at(7, t) * (distance - effect.param_at(6, t)) / 1000.0;
+    Some(amount.clamp(0.0, 1.0))
+}
+
+/// Haze settings for direct cloth drawing: the layer's first
+/// enabled 大気遠近 effect (distance amount already resolved).
+fn fog_settings(layer: &Layer, t: f64, amount_override: Option<f64>) -> Option<crate::cloth::FogSettings> {
+    let effect = layer
+        .effects
+        .iter()
+        .find(|e| e.enabled && e.kind == EffectKind::AtmosphericFog)?;
+    Some(crate::cloth::FogSettings {
+        amount: amount_override.unwrap_or_else(|| effect.param_at(0, t)),
+        color: [effect.param_at(1, t), effect.param_at(2, t), effect.param_at(3, t)],
+        contrast_loss: effect.param_at(4, t),
+    })
+}
+
+/// Index of the cloth effect when the layer can take the
+/// direct comp-space cloth path (v0.10 depth integration):
+/// 3D layer, exactly one enabled cloth effect, nothing after
+/// it except haze / posterize-time, no spill effects before
+/// it (they need the padded layer-local path), mirror/hide
+/// backface. Everything else keeps the layer-local path.
+fn direct_cloth_index(layer: &Layer, t: f64) -> Option<usize> {
+    if !layer.is_3d || matches!(layer.backface, BackfaceMode::Color | BackfaceMode::Asset) {
+        return None;
+    }
+    let cloth: Vec<usize> = layer
+        .effects
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.enabled && e.kind == EffectKind::Cloth)
+        .map(|(i, _)| i)
+        .collect();
+    if cloth.len() != 1 {
+        return None;
+    }
+    let idx = cloth[0];
+    for (i, e) in layer.effects.iter().enumerate() {
+        if !e.enabled || i == idx || effects::is_neutral(e, t) {
+            continue;
+        }
+        if i > idx
+            && !matches!(
+                e.kind,
+                EffectKind::AtmosphericFog | EffectKind::PosterizeTime
+            )
+        {
+            return None;
+        }
+        if i < idx
+            && matches!(
+                e.kind,
+                EffectKind::Glow
+                    | EffectKind::DropShadow
+                    | EffectKind::RgbShift
+                    | EffectKind::Extrude
+                    | EffectKind::CornerPin
+                    | EffectKind::MeshWarp
+                    | EffectKind::TurbulentDisplace
+            )
+        {
+            return None;
+        }
+    }
+    Some(idx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_layer(
     project: &Project,
@@ -801,83 +886,11 @@ fn draw_layer(
         // Light is applied during warp sampling, not baked into
         // the mutated source: it changes every subframe and would
         // defeat the mutated-source cache.
-        let needs_mutation = layer.masks.iter().any(|m| m.enabled)
-            || layer
-                .effects
-                .iter()
-                .any(|e| !effects::is_neutral(e, sample_t));
-        let (mut src_owned, pad) = if needs_mutation {
-            mutated_source(&src_arc, layer, sample_t)
-        } else {
-            (src_arc.clone(), 0.0)
-        };
-        if dof_radius > 0.5 {
-            // DoF radius varies per subframe, but blur() rounds it
-            // to an integer, so cache by (source, rounded radius).
-            src_owned = dof_blurred(&src_owned, dof_radius);
-        }
         let world = comp.world_matrix(layer.id, sample_t);
-        // Back face: when the camera orbits behind a 3D plane,
-        // the artwork shows mirrored unless the layer chooses
-        // hide / flat colour / another asset. Facing is judged
-        // per layer (array copies share the layer orientation
-        // plus their rotation increment, judged in the loop).
-        let back_src_owned: Option<Arc<Frame>> = if layer.is_3d
-            && layer.backface != BackfaceMode::Mirror
-            && layer.backface != BackfaceMode::Hide
-        {
-            match layer.backface {
-                BackfaceMode::Color => {
-                    // Card back in flat colour, keeping the
-                    // source alpha silhouette (cutouts stay cut).
-                    let mut f = Frame::filled(
-                        src_owned.width,
-                        src_owned.height,
-                        layer.backface_color,
-                    );
-                    for (dst, src_px) in f
-                        .px
-                        .chunks_exact_mut(4)
-                        .zip(src_owned.px.chunks_exact(4))
-                    {
-                        dst[3] = layer.backface_color[3] as f32 * src_px[3];
-                    }
-                    Some(Arc::new(f))
-                }
-                BackfaceMode::Asset => layer
-                    .backface_asset
-                    .and_then(|id| project.asset(id).cloned())
-                    .and_then(|asset| provider.asset_frame(project, comp, &asset, sample_t))
-                    .map(|f| {
-                        let mut f = if f.width == src_owned.width
-                            && f.height == src_owned.height
-                        {
-                            (*f).clone()
-                        } else {
-                            f.scaled(src_owned.width, src_owned.height)
-                        };
-                        for (dst, src_px) in f
-                            .px
-                            .chunks_exact_mut(4)
-                            .zip(src_owned.px.chunks_exact(4))
-                        {
-                            dst[3] *= src_px[3];
-                        }
-                        Arc::new(f)
-                    }),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let src: &Frame = &src_owned;
-
-        // Repeater cells (single cell when disabled), drawn
-        // far-to-near for 3D layers so translucent copies stack
-        // correctly (opaque copies also share the depth buffer).
+        let anchor = layer.transform.anchor_at(sample_t);
         let mut cells = repeater_cells(layer, sample_t);
         if layer.is_3d && cells.len() > 1 {
-            let centre = Vec3::new(src.width as f64 / 2.0, src.height as f64 / 2.0, 0.0);
+            let centre = Vec3::new(src_arc.width as f64 / 2.0, src_arc.height as f64 / 2.0, 0.0);
             cells.sort_by(|a, b| {
                 let za = camera
                     .to_camera(world.mul(Mat4::translation(a.offset)).transform_point(centre))
@@ -888,8 +901,143 @@ fn draw_layer(
                 zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
             });
         }
-        let anchor = layer.transform.anchor_at(sample_t);
+        // v0.10: 3D cloth layers draw their mesh directly in
+        // comp space against the shared depth buffer when the
+        // effect stack allows it (see direct_cloth_index).
+        let direct_cloth = if dof_radius <= 0.5 {
+            direct_cloth_index(layer, sample_t)
+        } else {
+            None
+        };
+        if let Some(cloth_idx) = direct_cloth {
+            // Source with masks/roto + pre-cloth effects applied.
+            // A distance-linked haze effect is deferred to the
+            // draw (per-copy amount), wherever it sits.
+            let mut src = (*src_arc).clone();
+            apply_masks(&mut src, layer, 0.0, sample_t);
+            apply_roto(&mut src, layer, 0.0, sample_t);
+            let base_ctx = effects::EffectContext {
+                cloth: crate::cloth::ClothContext {
+                    fps: comp.fps,
+                    phase_frames: 0.0,
+                },
+                fog_amount: None,
+            };
+            for (i, effect) in layer.effects.iter().enumerate() {
+                if i >= cloth_idx {
+                    break;
+                }
+                if effect.kind == EffectKind::AtmosphericFog
+                    && effect.param_at(5, sample_t) >= 0.5
+                {
+                    continue;
+                }
+                effects::apply_effect_ctx(&mut src, effect, sample_t, 0.0, base_ctx);
+            }
+            let cloth_effect = &layer.effects[cloth_idx];
+            for cell in cells {
+                let m = world
+                    .mul(Mat4::translation(cell.offset))
+                    .mul(Mat4::translation(anchor))
+                    .mul(Mat4::rotation_z(cell.rotation[2]))
+                    .mul(Mat4::rotation_y(cell.rotation[1]))
+                    .mul(Mat4::rotation_x(cell.rotation[0]))
+                    .mul(Mat4::scaling(Vec3::new(cell.scale, cell.scale, 1.0)))
+                    .mul(Mat4::translation(anchor.scale(-1.0)));
+                if layer.backface == BackfaceMode::Hide {
+                    let normal = m.basis_z().normalize().scale(-1.0);
+                    let centre_w = m.transform_point(Vec3::new(
+                        src.width as f64 / 2.0,
+                        src.height as f64 / 2.0,
+                        0.0,
+                    ));
+                    if normal.length() >= 0.5
+                        && normal.dot(camera.position.sub(centre_w)) < 0.0
+                    {
+                        continue;
+                    }
+                }
+                let cell_centre = m.transform_point(Vec3::new(
+                    src.width as f64 / 2.0,
+                    src.height as f64 / 2.0,
+                    0.0,
+                ));
+                let fog_amount =
+                    distance_fog_amount(layer, sample_t, camera, cell_centre);
+                // Haze applies in the draw only when it sits
+                // after the cloth or is distance-linked.
+                let fog = layer
+                    .effects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.enabled && e.kind == EffectKind::AtmosphericFog)
+                    .and_then(|(i, e)| {
+                        if i > cloth_idx || e.param_at(5, sample_t) >= 0.5 {
+                            fog_settings(layer, sample_t, fog_amount)
+                        } else {
+                            None
+                        }
+                    });
+                crate::cloth::draw_cloth_comp(
+                    &src,
+                    cloth_effect,
+                    sample_t,
+                    crate::cloth::ClothContext {
+                        fps: comp.fps,
+                        phase_frames: cell.phase_frames,
+                    },
+                    m,
+                    camera,
+                    options.scale,
+                    opacity * cell.opacity,
+                    layer.blend,
+                    light as f32,
+                    fog,
+                    out,
+                    depth_buf,
+                );
+            }
+            continue;
+        }
+        // Per-copy source: array copies differ by cloth phase
+        // and distance haze (v0.10); the mutated-source cache
+        // keys on both, so identical copies still share.
+        let needs_mutation = layer.masks.iter().any(|m| m.enabled)
+            || roto_active(layer, sample_t)
+            || layer
+                .effects
+                .iter()
+                .any(|e| !effects::is_neutral(e, sample_t))
+            || layer.effects.iter().any(|e| {
+                e.enabled
+                    && e.kind == EffectKind::AtmosphericFog
+                    && e.param_at(5, sample_t) >= 0.5
+            });
         for cell in cells {
+            let cell_centre_local = Vec3::new(
+                src_arc.width as f64 / 2.0,
+                src_arc.height as f64 / 2.0,
+                0.0,
+            );
+            let cell_centre_world = world
+                .mul(Mat4::translation(cell.offset))
+                .transform_point(cell_centre_local);
+            let ctx = effects::EffectContext {
+                cloth: crate::cloth::ClothContext {
+                    fps: comp.fps,
+                    phase_frames: cell.phase_frames,
+                },
+                fog_amount: distance_fog_amount(layer, sample_t, camera, cell_centre_world),
+            };
+            let (mut src_owned, pad) = if needs_mutation {
+                mutated_source(&src_arc, layer, sample_t, ctx)
+            } else {
+                (src_arc.clone(), 0.0)
+            };
+            if dof_radius > 0.5 {
+                src_owned = dof_blurred(&src_owned, dof_radius);
+            }
+            let src: &Frame = &src_owned;
             // Rotate/scale each copy around the layer anchor, then
             // offset it: copy centre lands at position + offset.
             let m = world
@@ -901,7 +1049,54 @@ fn draw_layer(
                 .mul(Mat4::rotation_x(cell.rotation[0]))
                 .mul(Mat4::scaling(Vec3::new(cell.scale, cell.scale, 1.0)))
                 .mul(Mat4::translation(anchor.scale(-1.0)));
-            // Facing: plane normal (-basis_z) vs view direction.
+            // Back face: judged per copy (orientation includes
+            // the array rotation increment).
+            let back_src_owned: Option<Arc<Frame>> = if layer.is_3d
+                && layer.backface != BackfaceMode::Mirror
+                && layer.backface != BackfaceMode::Hide
+            {
+                match layer.backface {
+                    BackfaceMode::Color => {
+                        let mut f = Frame::filled(
+                            src.width,
+                            src.height,
+                            layer.backface_color,
+                        );
+                        for (dst, src_px) in f
+                            .px
+                            .chunks_exact_mut(4)
+                            .zip(src.px.chunks_exact(4))
+                        {
+                            dst[3] = layer.backface_color[3] as f32 * src_px[3];
+                        }
+                        Some(Arc::new(f))
+                    }
+                    BackfaceMode::Asset => layer
+                        .backface_asset
+                        .and_then(|id| project.asset(id).cloned())
+                        .and_then(|asset| {
+                            provider.asset_frame(project, comp, &asset, sample_t)
+                        })
+                        .map(|f| {
+                            let mut f = if f.width == src.width && f.height == src.height {
+                                (*f).clone()
+                            } else {
+                                f.scaled(src.width, src.height)
+                            };
+                            for (dst, src_px) in f
+                                .px
+                                .chunks_exact_mut(4)
+                                .zip(src.px.chunks_exact(4))
+                            {
+                                dst[3] *= src_px[3];
+                            }
+                            Arc::new(f)
+                        }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let cell_src: &Frame = if layer.is_3d && layer.backface != BackfaceMode::Mirror {
                 let normal = m.basis_z().normalize().scale(-1.0);
                 let centre_w = m.transform_point(Vec3::new(
@@ -1066,11 +1261,23 @@ fn draw_extruded_layer(
     let Some(src) = layer_source(project, comp, layer, t, provider, options, depth) else {
         return;
     };
-    // Masks/effects shape the silhouette before meshing.
+    // Masks/roto/effects shape the silhouette before meshing.
     let needs_mutation = layer.masks.iter().any(|m| m.enabled)
+        || roto_active(layer, t)
         || layer.effects.iter().any(|e| !effects::is_neutral(e, t));
     let (src, _pad) = if needs_mutation {
-        mutated_source(&src, layer, t)
+        mutated_source(
+            &src,
+            layer,
+            t,
+            effects::EffectContext {
+                cloth: crate::cloth::ClothContext {
+                    fps: comp.fps,
+                    phase_frames: 0.0,
+                },
+                fog_amount: None,
+            },
+        )
     } else {
         (src, 0.0)
     };
@@ -1211,12 +1418,24 @@ fn draw_mesh_layer(
         // Extruded layers already applied them to the source
         // before meshing, so they skip this pass.
         if apply_masks_effects {
-            if layer.masks.iter().any(|mk| mk.enabled) {
-                apply_masks(&mut buf, layer, out.width as f64 / 2.0);
-            }
+            // Model masks/roto are authored around the model
+            // centre, which sits at the comp centre in `buf`.
+            apply_masks(&mut buf, layer, out.width as f64 / 2.0, t);
+            apply_roto(&mut buf, layer, out.width as f64 / 2.0, t);
             for effect in &layer.effects {
                 if !effects::is_neutral(effect, t) {
-                    effects::apply_effect(&mut buf, effect, t);
+                    // Per-copy cloth phase + distance haze (v0.10).
+                    let cell_centre = world
+                        .mul(Mat4::translation(cell.offset))
+                        .transform_point(Vec3::ZERO);
+                    let ctx = effects::EffectContext {
+                        cloth: crate::cloth::ClothContext {
+                            fps: comp.fps,
+                            phase_frames: cell.phase_frames,
+                        },
+                        fog_amount: distance_fog_amount(layer, t, camera, cell_centre),
+                    };
+                    effects::apply_effect_ctx(&mut buf, effect, t, 0.0, ctx);
                 }
             }
         }
@@ -1273,7 +1492,12 @@ struct MutatedKey {
     mask_hash: u64,
 }
 
-fn mutated_key(src: &Arc<Frame>, layer: &Layer, t: f64) -> MutatedKey {
+fn mutated_key(
+    src: &Arc<Frame>,
+    layer: &Layer,
+    t: f64,
+    ctx: effects::EffectContext,
+) -> MutatedKey {
     let mut params = Vec::with_capacity(layer.effects.len() * 4 + 2);
     for effect in &layer.effects {
         params.push(effect.kind as u64 | ((effect.enabled as u64) << 8));
@@ -1284,16 +1508,43 @@ fn mutated_key(src: &Arc<Frame>, layer: &Layer, t: f64) -> MutatedKey {
             // Seed/phase terms derived from t inside apply_effect.
             EffectKind::Glitch | EffectKind::FilmGrain => params.push(t.floor().to_bits()),
             EffectKind::WaveWarp => params.push(t.to_bits()),
+            // Cloth state depends on the whole history since the
+            // start frame, not just the parameters at t; the free
+            // pins are not parameters, so hash them in too.
+            EffectKind::Cloth => {
+                params.push(t.to_bits());
+                params.push(ctx.cloth.fps.to_bits());
+                params.push(ctx.cloth.phase_frames.to_bits());
+                params.push(effect.cloth_pins.len() as u64);
+                for pin in &effect.cloth_pins {
+                    params.push(pin[0].to_bits());
+                    params.push(pin[1].to_bits());
+                }
+            }
+            EffectKind::AtmosphericFog => {
+                params.push(ctx.fog_amount.map(|a| a.to_bits()).unwrap_or(0));
+            }
             _ => {}
         }
     }
-    let mask_hash = if layer.masks.is_empty() {
+    let mask_hash = if layer.masks.is_empty() && !layer.roto.enabled {
         0
     } else {
-        // Masks are few and small; hashing their Debug form is
-        // cheaper than re-applying them. Collision risk is
-        // negligible (64-bit) and bounded to mask shape changes.
-        let text = format!("{:?}", layer.masks);
+        // Masks/roto are few and small; hashing their Debug form
+        // is cheaper than re-applying them. The Debug form covers
+        // keyframes, expansion and vertex feathers. Time enters
+        // the hash only when the result can actually change with
+        // it (keyframed masks or an enabled rotobrush), so static
+        // masks keep hitting the cache across subframes while
+        // animated ones can never serve a stale shape.
+        let time_dependent = layer.roto.enabled
+            || layer.masks.iter().any(|m| m.enabled && !m.keyframes.is_empty());
+        let text = format!(
+            "{:?}|{:?}|{}",
+            layer.masks,
+            layer.roto,
+            if time_dependent { t.to_bits() } else { 0 }
+        );
         let mut h: u64 = 0xcbf29ce484222325;
         for b in text.bytes() {
             h ^= b as u64;
@@ -1314,8 +1565,9 @@ fn mutated_source(
     src_arc: &Arc<Frame>,
     layer: &Layer,
     t: f64,
+    ctx: effects::EffectContext,
 ) -> (Arc<Frame>, f64) {
-    let key = mutated_key(src_arc, layer, t);
+    let key = mutated_key(src_arc, layer, t, ctx);
     let hit = MUTATED_CACHE.with(|cache| {
         let cache = cache.borrow();
         cache.iter().find_map(|(k, weak, frame, pad)| {
@@ -1357,6 +1609,8 @@ fn mutated_source(
             EffectKind::CornerPin => max_abs_param(e, 8) + 2.0,
             EffectKind::MeshWarp => max_abs_param(e, 18) + 2.0,
             EffectKind::TurbulentDisplace => e.param_at(0, t).abs() + 2.0,
+            // Cloth spills into the authored margin (余白).
+            EffectKind::Cloth => e.param_at(17, t).clamp(0.0, 2048.0),
             _ => 0.0,
         });
     }
@@ -1366,9 +1620,12 @@ fn mutated_source(
         src = pad_frame(&src, pad.ceil() as u32);
         pad = pad.ceil();
     }
-    apply_masks(&mut src, layer, pad);
+    apply_masks(&mut src, layer, pad, t);
+    // Rotobrush matte after masks, before effects (AE order:
+    // the matte shapes the layer, effects then work on it).
+    apply_roto(&mut src, layer, pad, t);
     for effect in &layer.effects {
-        effects::apply_effect_padded(&mut src, effect, t, pad);
+        effects::apply_effect_ctx(&mut src, effect, t, pad, ctx);
     }
     let frame = Arc::new(src);
     // Cache unless huge (a full-screen mutated frame is 33 MB at
@@ -1456,6 +1713,10 @@ struct RepeaterCell {
     rotation: [f64; 3],
     scale: f64,
     opacity: f64,
+    /// Copy index (0 = original) and cloth phase offset in
+    /// frames for this copy (Array3d: index * 配列 布の位相ずれ).
+    index: usize,
+    phase_frames: f64,
 }
 
 fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
@@ -1466,6 +1727,8 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
             rotation: [0.0; 3],
             scale: 1.0,
             opacity: 1.0,
+            index: 0,
+            phase_frames: 0.0,
         }]
     };
     if !r.enabled {
@@ -1491,6 +1754,12 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
                 r.array_rotation[1].eval(t),
                 r.array_rotation[2].eval(t),
             ];
+            let phase_step = r.array_phase.eval(t);
+            let phase_step = if phase_step.is_finite() {
+                phase_step.clamp(-3600.0, 3600.0)
+            } else {
+                0.0
+            };
             let scale_step = r.array_scale.eval(t);
             let scale_step = if scale_step.is_finite() {
                 scale_step.clamp(0.01, 4.0)
@@ -1510,6 +1779,8 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
                         ],
                         scale: scale_step.powf(k),
                         opacity: r.opacity_decay.powf(k) * fade,
+                        index: i as usize,
+                        phase_frames: phase_step * k,
                     }
                 })
                 .filter(|c| c.opacity > 0.001)
@@ -1532,6 +1803,8 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
                         rotation: [0.0, 0.0, a.to_degrees() + 90.0 + r.rotation_step * i as f64],
                         scale: r.scale_decay.powf(i as f64),
                         opacity: r.opacity_decay.powf(i as f64),
+                        index: i as usize,
+                        phase_frames: 0.0,
                     }
                 })
                 .collect()
@@ -1541,6 +1814,7 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
                 return single();
             }
             let mut cells = Vec::new();
+            let mut cell_index = 0usize;
             let cx = (r.count_x as f64 - 1.0) / 2.0;
             let cy = (r.count_y as f64 - 1.0) / 2.0;
             for j in 0..r.count_y {
@@ -1553,7 +1827,10 @@ fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
                         rotation: [0.0, 0.0, r.rotation_step * step],
                         scale: r.scale_decay.powf(step),
                         opacity: r.opacity_decay.powf(step),
+                        index: cell_index,
+                        phase_frames: 0.0,
                     });
+                    cell_index += 1;
                 }
             }
             cells
@@ -1779,11 +2056,25 @@ pub fn projected_corners(
 
 // ---------- masks ----------
 
+/// True when the rotobrush matte will change pixels at `t`
+/// (enabled and a keyframe exists at or before `t`).
+fn roto_active(layer: &Layer, t: f64) -> bool {
+    layer.roto.enabled && !layer.roto.strokes_at(t).is_empty()
+}
+
 /// Masks are authored in original layer coordinates; `pad` is the
 /// transparent border around that rect in `frame`, so mask tests
 /// shift by -pad (previously masks drifted by the pad amount
 /// whenever a spill/displacement effect added padding).
-fn apply_masks(frame: &mut Frame, layer: &Layer, pad: f64) {
+///
+/// v0.8 evaluation is signed-distance based: for the evaluated
+/// polygon at time `t`, with `d` the signed distance to the edge
+/// (positive inside), alpha = clamp(0.5 + (d + expansion) /
+/// max(feather_at, 1)). `feather_at` interpolates the vertex
+/// feathers of the nearest edge, so feather can vary around the
+/// mask; feather 0 still gets a 1px antialiased edge. Add masks
+/// combine with max, Subtract masks multiply, as before.
+fn apply_masks(frame: &mut Frame, layer: &Layer, pad: f64, t: f64) {
     let masks: Vec<&Mask> = layer.masks.iter().filter(|m| m.enabled).collect();
     if masks.is_empty() {
         return;
@@ -1791,55 +2082,40 @@ fn apply_masks(frame: &mut Frame, layer: &Layer, pad: f64) {
     let has_add = masks.iter().any(|m| m.mode == MaskMode::Add);
     let mut alpha =
         vec![if has_add { 0.0f32 } else { 1.0f32 }; (frame.width * frame.height) as usize];
+    let w = frame.width as usize;
     for mask in masks {
-        // Flatten bezier paths once per mask, not once per pixel.
-        let poly: Option<Vec<(f64, f64)>> = match &mask.shape {
-            MaskShape::Path { points, closed } => Some(flatten_path(points, *closed)),
-            _ => None,
-        };
-        let inside = |x: f64, y: f64| -> bool {
-            match (&mask.shape, &poly) {
-                (_, Some(poly)) => point_in_polygon(poly, x, y),
-                (shape, None) => point_in_mask(shape, x, y),
-            }
-        };
-        // Only scan the mask's bounding box (plus feather spread).
-        let (bx0, by0, bx1, by1) = mask_bbox(&mask.shape, poly.as_deref());
-        let margin = if mask.feather > 0.5 {
-            (mask.feather * 3.0).ceil() as i64 + 1
-        } else {
-            0
-        };
-        // Mask bbox is in layer coordinates; scan in frame coords.
-        let x0 = (((bx0 + pad).floor() as i64) - margin).clamp(0, frame.width as i64);
-        let x1 = (((bx1 + pad).ceil() as i64) + margin).clamp(0, frame.width as i64);
-        let y0 = (((by0 + pad).floor() as i64) - margin).clamp(0, frame.height as i64);
-        let y1 = (((by1 + pad).ceil() as i64) + margin).clamp(0, frame.height as i64);
-        if x1 <= x0 || y1 <= y0 {
-            // Mask covers nothing: Add leaves alpha as-is (still
-            // needs the multiply below only if another mask ran),
-            // Subtract is a no-op. Either way nothing to merge.
+        let evaluated = mask.eval_at(t);
+        let poly = &evaluated.polygon;
+        if poly.len() < 3 {
             continue;
         }
-        let mut m = Frame::new(frame.width, frame.height);
+        let edges = polygon_edges(poly, &evaluated.vertex_feathers, evaluated.feather);
+        let max_feather = evaluated
+            .vertex_feathers
+            .iter()
+            .copied()
+            .fold(evaluated.feather, f64::max)
+            .max(0.0);
+        // Scan only the polygon bbox plus the distance over
+        // which alpha can be non-zero (feather + |expansion|).
+        // Outside it the mask value is 0, identity for both modes.
+        let (bx0, by0, bx1, by1) = polygon_bbox(poly);
+        let margin = max_feather + mask.expansion.abs() + 1.0;
+        let x0 = ((bx0 + pad - margin).floor() as i64).clamp(0, frame.width as i64);
+        let x1 = ((bx1 + pad + margin).ceil() as i64).clamp(0, frame.width as i64);
+        let y0 = ((by0 + pad - margin).floor() as i64).clamp(0, frame.height as i64);
+        let y1 = ((by1 + pad + margin).ceil() as i64).clamp(0, frame.height as i64);
         for y in y0..y1 {
-            for x in x0..x1 {
-                if inside(x as f64 + 0.5 - pad, y as f64 + 0.5 - pad) {
-                    m.set_pixel(x as u32, y as u32, [1.0, 1.0, 1.0, 1.0]);
-                }
-            }
-        }
-        if mask.feather > 0.5 {
-            effects::blur(&mut m, mask.feather);
-        }
-        // Merge only inside the (feather-expanded) bbox; outside it
-        // the mask value is 0, which is identity for both modes.
-        let w = frame.width as usize;
-        for y in y0..y1 {
+            let py = y as f64 + 0.5 - pad;
             let row = y as usize * w;
             for x in x0..x1 {
+                let px = x as f64 + 0.5 - pad;
+                let (d, feather_at) = signed_distance(&edges, px, py);
+                let mv = (0.5 + (d + mask.expansion) / feather_at.max(1.0)).clamp(0.0, 1.0) as f32;
+                if mv <= 0.0 {
+                    continue;
+                }
                 let idx = row + x as usize;
-                let mv = m.px[idx * 4 + 3];
                 match mask.mode {
                     MaskMode::Add => alpha[idx] = alpha[idx].max(mv),
                     MaskMode::Subtract => alpha[idx] *= 1.0 - mv,
@@ -1852,25 +2128,205 @@ fn apply_masks(frame: &mut Frame, layer: &Layer, pad: f64) {
     }
 }
 
-fn mask_bbox(shape: &MaskShape, poly: Option<&[(f64, f64)]>) -> (f64, f64, f64, f64) {
-    match shape {
-        MaskShape::Rect { x, y, w, h } | MaskShape::Ellipse { x, y, w, h } => {
-            (*x, *y, x + w, y + h)
+/// One polygon edge with its end-vertex feathers and bbox (the
+/// bbox gives a cheap distance lower bound for early rejection
+/// when the polygon has many edges).
+struct MaskEdge {
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    feather_a: f64,
+    feather_b: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+fn polygon_edges(poly: &[(f64, f64)], vertex_feathers: &[f64], feather: f64) -> Vec<MaskEdge> {
+    let n = poly.len();
+    (0..n)
+        .map(|i| {
+            let (ax, ay) = poly[i];
+            let (bx, by) = poly[(i + 1) % n];
+            MaskEdge {
+                ax,
+                ay,
+                bx,
+                by,
+                feather_a: vertex_feathers.get(i).copied().unwrap_or(feather),
+                feather_b: vertex_feathers.get((i + 1) % n).copied().unwrap_or(feather),
+                min_x: ax.min(bx),
+                min_y: ay.min(by),
+                max_x: ax.max(bx),
+                max_y: ay.max(by),
+            }
+        })
+        .collect()
+}
+
+/// Signed distance to the polygon (positive inside, even-odd
+/// rule) plus the feather interpolated along the nearest edge.
+fn signed_distance(edges: &[MaskEdge], px: f64, py: f64) -> (f64, f64) {
+    let mut inside = false;
+    let mut best_d2 = f64::INFINITY;
+    let mut best_feather = 0.0;
+    for e in edges {
+        // Even-odd crossing test (cheap, runs for every edge).
+        if (e.ay > py) != (e.by > py) {
+            let x_int = e.ax + (py - e.ay) / (e.by - e.ay) * (e.bx - e.ax);
+            if px < x_int {
+                inside = !inside;
+            }
         }
-        MaskShape::Path { .. } => {
-            let mut bbox = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-            if let Some(poly) = poly {
-                for &(x, y) in poly {
-                    bbox.0 = bbox.0.min(x);
-                    bbox.1 = bbox.1.min(y);
-                    bbox.2 = bbox.2.max(x);
-                    bbox.3 = bbox.3.max(y);
+        // Early rejection: distance to the edge bbox is a lower
+        // bound for the distance to the edge itself.
+        let dx = (e.min_x - px).max(px - e.max_x).max(0.0);
+        let dy = (e.min_y - py).max(py - e.max_y).max(0.0);
+        if dx * dx + dy * dy >= best_d2 {
+            continue;
+        }
+        let (ex, ey) = (e.bx - e.ax, e.by - e.ay);
+        let len2 = ex * ex + ey * ey;
+        let u = if len2 > 1e-12 {
+            (((px - e.ax) * ex + (py - e.ay) * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (cx, cy) = (e.ax + ex * u, e.ay + ey * u);
+        let d2 = (px - cx).powi(2) + (py - cy).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_feather = e.feather_a + (e.feather_b - e.feather_a) * u;
+        }
+    }
+    let d = best_d2.sqrt();
+    (if inside { d } else { -d }, best_feather.max(0.0))
+}
+
+fn polygon_bbox(poly: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+    let mut bbox = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &(x, y) in poly {
+        bbox.0 = bbox.0.min(x);
+        bbox.1 = bbox.1.min(y);
+        bbox.2 = bbox.2.max(x);
+        bbox.3 = bbox.3.max(y);
+    }
+    if bbox.0 == f64::MAX {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        bbox
+    }
+}
+
+/// Rotobrush matte (v0.8): multiply alpha by the stroke coverage
+/// at time `t`. When any paint stroke exists only the painted
+/// region survives; erase strokes then cut back into it. With
+/// erase strokes only, they simply remove alpha. Coverage is a
+/// smoothstep over the distance to the stroke polyline, centred
+/// on the brush radius with the stroke feather as transition
+/// width (minimum 1px for antialiasing). Coordinates follow the
+/// mask convention: layer-local, shifted by `pad` in `frame`
+/// (model layers pass comp-centre as `pad`, like masks).
+fn apply_roto(frame: &mut Frame, layer: &Layer, pad: f64, t: f64) {
+    if !layer.roto.enabled {
+        return;
+    }
+    let strokes = layer.roto.strokes_at(t);
+    if strokes.is_empty() {
+        return;
+    }
+    let has_paint = strokes.iter().any(|s| !s.erase);
+    let mut alpha = vec![
+        if has_paint { 0.0f32 } else { 1.0f32 };
+        (frame.width * frame.height) as usize
+    ];
+    // Paint first (max coverage), then erase (multiply down),
+    // regardless of authored order.
+    for pass_erase in [false, true] {
+        for stroke in strokes.iter().filter(|s| s.erase == pass_erase) {
+            apply_roto_stroke(&mut alpha, frame.width, frame.height, stroke, pad);
+        }
+    }
+    for (i, chunk) in frame.px.chunks_exact_mut(4).enumerate() {
+        chunk[3] *= alpha[i];
+    }
+}
+
+fn apply_roto_stroke(alpha: &mut [f32], width: u32, height: u32, stroke: &RotoStroke, pad: f64) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    let feather = stroke.feather.max(1.0);
+    let reach = stroke.radius.max(0.0) + feather / 2.0 + 1.0;
+    let (mut bx0, mut by0, mut bx1, mut by1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for p in &stroke.points {
+        bx0 = bx0.min(p[0]);
+        by0 = by0.min(p[1]);
+        bx1 = bx1.max(p[0]);
+        by1 = by1.max(p[1]);
+    }
+    let x0 = ((bx0 + pad - reach).floor() as i64).clamp(0, width as i64);
+    let x1 = ((bx1 + pad + reach).ceil() as i64).clamp(0, width as i64);
+    let y0 = ((by0 + pad - reach).floor() as i64).clamp(0, height as i64);
+    let y1 = ((by1 + pad + reach).ceil() as i64).clamp(0, height as i64);
+    // Segments with bboxes for the same early rejection as masks.
+    // A single-point stroke is a dot (degenerate segment).
+    let segments: Vec<([f64; 2], [f64; 2])> = if stroke.points.len() == 1 {
+        vec![(stroke.points[0], stroke.points[0])]
+    } else {
+        stroke
+            .points
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect()
+    };
+    let inner = stroke.radius - feather / 2.0;
+    let outer = stroke.radius + feather / 2.0;
+    let w = width as usize;
+    for y in y0..y1 {
+        let py = y as f64 + 0.5 - pad;
+        let row = y as usize * w;
+        for x in x0..x1 {
+            let px = x as f64 + 0.5 - pad;
+            let mut best_d2 = f64::INFINITY;
+            for (a, b) in &segments {
+                let dx = (a[0].min(b[0]) - px).max(px - a[0].max(b[0])).max(0.0);
+                let dy = (a[1].min(b[1]) - py).max(py - a[1].max(b[1])).max(0.0);
+                if dx * dx + dy * dy >= best_d2 {
+                    continue;
+                }
+                let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                let len2 = ex * ex + ey * ey;
+                let u = if len2 > 1e-12 {
+                    (((px - a[0]) * ex + (py - a[1]) * ey) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d2 = (px - (a[0] + ex * u)).powi(2) + (py - (a[1] + ey * u)).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    if best_d2 <= inner.max(0.0).powi(2) && inner >= 0.0 {
+                        break; // fully covered, no need to look further
+                    }
                 }
             }
-            if bbox.0 == f64::MAX {
-                (0.0, 0.0, 0.0, 0.0)
+            let dist = best_d2.sqrt();
+            if dist >= outer {
+                continue;
+            }
+            let coverage = if dist <= inner {
+                1.0f32
             } else {
-                bbox
+                let u = ((dist - inner) / feather).clamp(0.0, 1.0);
+                (1.0 - u * u * (3.0 - 2.0 * u)) as f32
+            };
+            let idx = row + x as usize;
+            if stroke.erase {
+                alpha[idx] *= 1.0 - coverage;
+            } else {
+                alpha[idx] = alpha[idx].max(coverage);
             }
         }
     }
