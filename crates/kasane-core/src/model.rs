@@ -1,0 +1,1478 @@
+//! Project model: Project -> Assets + Compositions -> Layers.
+//!
+//! Layers are stored top-first in `Composition::layers` (index 0 is
+//! the front-most layer, like the AE timeline). Every animatable
+//! scalar is a `Property`; `PropPath` addresses one channel of one
+//! layer for the UI, graph editor and undo labelling.
+
+use crate::anim::Property;
+use crate::math::{zoom_for_focal, CameraBasis, Mat4, Vec3};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub type Id = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssetKind {
+    Image,
+    Video,
+    Audio,
+    /// 3D model (glTF/GLB, OBJ, STL). width/height hold the
+    /// triangle/vertex counts for display; duration_sec holds the
+    /// first animation clip length (0 = static).
+    Model,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: Id,
+    pub name: String,
+    /// Path as stored in the project (absolute, or relative to the
+    /// project file when saved next to it).
+    pub path: String,
+    pub kind: AssetKind,
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f64,
+    pub fps: f64,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    Normal,
+    Add,
+    Screen,
+    Multiply,
+}
+
+impl BlendMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "通常",
+            BlendMode::Add => "加算",
+            BlendMode::Screen => "スクリーン",
+            BlendMode::Multiply => "乗算",
+        }
+    }
+    pub const ALL: [BlendMode; 4] = [
+        BlendMode::Normal,
+        BlendMode::Add,
+        BlendMode::Screen,
+        BlendMode::Multiply,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextData {
+    pub text: String,
+    pub font_family: String,
+    pub size: f64,
+    pub color: [f64; 4],
+    pub stroke_color: [f64; 4],
+    pub stroke_width: f64,
+    /// 0 = left, 1 = center, 2 = right.
+    pub align: u8,
+    pub line_spacing: f64,
+    pub tracking: f64,
+    pub shadow_color: [f64; 4],
+    pub shadow_offset: [f64; 2],
+    pub shadow_blur: f64,
+    #[serde(default)]
+    pub animator: TextAnimator,
+}
+
+impl Default for TextData {
+    fn default() -> Self {
+        TextData {
+            text: "テキスト".into(),
+            font_family: String::new(),
+            size: 96.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            stroke_color: [0.0, 0.0, 0.0, 1.0],
+            stroke_width: 0.0,
+            align: 1,
+            line_spacing: 1.2,
+            tracking: 0.0,
+            shadow_color: [0.0, 0.0, 0.0, 0.6],
+            shadow_offset: [6.0, 6.0],
+            shadow_blur: 4.0,
+            animator: TextAnimator::default(),
+        }
+    }
+}
+
+/// Per-character text animator (basic AE-style range selector).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextAnimator {
+    pub enabled: bool,
+    /// 0..100, keyframable. Characters appear in order as it rises.
+    pub progress: Property,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    /// Opacity (percent) of a character before it is selected.
+    pub opacity_from: f64,
+    /// Scale (percent) of a character before it is selected.
+    pub scale_from: f64,
+    /// Range selector start/end in percent of the string.
+    pub range_start: f64,
+    pub range_end: f64,
+}
+impl Default for TextAnimator {
+    fn default() -> Self { TextAnimator{enabled:false,progress:Property::new(100.0),offset_x:0.0,offset_y:60.0,opacity_from:0.0,scale_from:50.0,range_start:0.0,range_end:100.0} }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShapeKind { Rect, Ellipse, Star, Polygon }
+impl ShapeKind { pub fn label(self)->&'static str{match self{ShapeKind::Rect=>"長方形",ShapeKind::Ellipse=>"楕円",ShapeKind::Star=>"星",ShapeKind::Polygon=>"多角形"}} }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShapeData {
+    pub shape: ShapeKind,
+    pub width: f64,
+    pub height: f64,
+    pub fill: [f64;4],
+    pub stroke: [f64;4],
+    pub stroke_width: f64,
+    pub points: u32,
+    pub inner_ratio: f64,
+    pub corner_radius: f64,
+    /// Trim paths (percent of outline): stroke is drawn only
+    /// between start and end, rotated by offset.
+    #[serde(default)]
+    pub trim_start: Property,
+    #[serde(default = "trim_end_default")]
+    pub trim_end: Property,
+    #[serde(default)]
+    pub trim_offset: Property,
+}
+fn trim_end_default() -> Property { Property::new(100.0) }
+impl Default for ShapeData {
+    fn default()->Self{ShapeData{shape:ShapeKind::Rect,width:400.0,height:300.0,fill:[0.9,0.2,0.45,1.0],stroke:[1.0,1.0,1.0,1.0],stroke_width:0.0,points:5,inner_ratio:0.5,corner_radius:0.0,trim_start:Property::new(0.0),trim_end:Property::new(100.0),trim_offset:Property::new(0.0)}}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackMatteMode { Alpha, Luma }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackMatte { pub layer: Id, pub mode: TrackMatteMode, pub invert: bool }
+
+/// Deterministic particle emitter (seeded; scrubbing reproduces
+/// the same frame). Particles are generated analytically from
+/// spawn index, never simulated statefully.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticleData {
+    /// Particles per second.
+    pub rate: f64,
+    pub life_sec: f64,
+    pub speed: f64,
+    pub direction_deg: f64,
+    pub spread_deg: f64,
+    pub gravity: f64,
+    pub size: f64,
+    pub size_end: f64,
+    pub color: [f64; 4],
+    /// 0 = circle, 1 = square, 2 = star.
+    pub shape: u8,
+    pub seed: u64,
+    pub emitter_w: f64,
+    pub emitter_h: f64,
+}
+impl Default for ParticleData {
+    fn default() -> Self {
+        ParticleData { rate: 60.0, life_sec: 2.0, speed: 220.0, direction_deg: -90.0,
+            spread_deg: 50.0, gravity: 160.0, size: 14.0, size_end: 2.0,
+            color: [1.0, 0.75, 0.25, 1.0], shape: 0, seed: 1, emitter_w: 0.0, emitter_h: 0.0 }
+    }
+}
+
+/// Where a 3D model layer gets its environment map (reflection +
+/// image-based light), AE Environment Light style. The source is
+/// sampled every frame, so a video / precomp source makes moving
+/// footage reflect in the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EnvSource {
+    #[default]
+    None,
+    /// Another layer in the same comp (its rendered source).
+    Layer(Id),
+    /// An image/video asset directly.
+    Asset(Id),
+    /// A precomposition rendered as the environment.
+    Comp(Id),
+}
+
+/// How the environment image wraps the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EnvMode {
+    /// 2:1 equirectangular panorama (HDRI / 360 footage).
+    #[default]
+    Equirect,
+    /// Plain footage treated as the front hemisphere (mirrored
+    /// wrap), so ordinary video reflects sensibly.
+    Flat,
+}
+
+impl EnvMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvMode::Equirect => "等距円筒（360°）",
+            EnvMode::Flat => "平面映像",
+        }
+    }
+}
+
+/// 3D model layer options: material overrides, environment
+/// reflection / IBL, embedded animation playback.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelData {
+    /// Centre the model and scale its largest dimension to
+    /// 600px at scale 100% (AE "Make Comp Size" equivalent).
+    #[serde(default = "default_true")]
+    pub normalize: bool,
+    /// Extra unit scale multiplier (model units -> px when
+    /// normalize is off; fine trim when on).
+    #[serde(default = "one_f64")]
+    pub unit_scale: f64,
+    pub wireframe: bool,
+    /// Material overrides; negative metallic/roughness = keep
+    /// the model's own value.
+    pub tint: [f64; 4],
+    pub use_tint: bool,
+    pub metallic: Property,
+    pub roughness: Property,
+    /// Environment reflection strength (0..2, 1 = physical).
+    pub reflection: Property,
+    /// Environment light (IBL diffuse) strength.
+    pub env_intensity: Property,
+    pub env_source: EnvSource,
+    pub env_mode: EnvMode,
+    /// Environment rotation around Y, degrees.
+    pub env_rotation: Property,
+    /// Embedded animation clip index (-1 = none / rest pose).
+    pub anim_clip: i32,
+    pub anim_offset_sec: f64,
+    pub anim_speed: f64,
+    pub anim_loop: bool,
+}
+
+fn one_f64() -> f64 { 1.0 }
+
+impl Default for ModelData {
+    fn default() -> Self {
+        ModelData {
+            normalize: true,
+            unit_scale: 1.0,
+            wireframe: false,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            use_tint: false,
+            metallic: Property::new(-1.0),
+            roughness: Property::new(-1.0),
+            reflection: Property::new(1.0),
+            env_intensity: Property::new(1.0),
+            env_source: EnvSource::None,
+            env_mode: EnvMode::Equirect,
+            env_rotation: Property::new(0.0),
+            anim_clip: 0,
+            anim_offset_sec: 0.0,
+            anim_speed: 1.0,
+            anim_loop: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LayerKind {
+    Image {
+        asset: Id,
+    },
+    Video {
+        asset: Id,
+        include_audio: bool,
+    },
+    Audio {
+        asset: Id,
+    },
+    Text(TextData),
+    Solid {
+        color: [f64; 4],
+        width: u32,
+        height: u32,
+    },
+    Null,
+    Camera,
+    Shape(ShapeData),
+    Adjustment,
+    Light { intensity: f64, color: [f64; 4] },
+    /// Precomposition: renders another composition as this layer.
+    Comp {
+        comp: Id,
+    },
+    Particles(ParticleData),
+    /// 3D model asset (glTF/GLB, OBJ, STL), always 3D.
+    Model {
+        asset: Id,
+        #[serde(default)]
+        data: Box<ModelData>,
+    },
+}
+
+impl LayerKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LayerKind::Image { .. } => "画像",
+            LayerKind::Video { .. } => "動画",
+            LayerKind::Audio { .. } => "音声",
+            LayerKind::Text(_) => "テキスト",
+            LayerKind::Solid { .. } => "単色",
+            LayerKind::Null => "ヌル",
+            LayerKind::Camera => "カメラ",
+            LayerKind::Comp { .. } => "プリコンポーズ",
+            LayerKind::Shape(_) => "シェイプ",
+            LayerKind::Adjustment => "調整",
+            LayerKind::Light { .. } => "ライト",
+            LayerKind::Particles(_) => "パーティクル",
+            LayerKind::Model { .. } => "3Dモデル",
+        }
+    }
+    pub fn is_visual(&self) -> bool {
+        !matches!(
+            self,
+            LayerKind::Audio { .. }
+                | LayerKind::Null
+                | LayerKind::Camera
+                | LayerKind::Adjustment
+                | LayerKind::Light { .. }
+        )
+    }
+}
+
+/// Transform channels. Scale is in percent (100 = authored size),
+/// rotation in degrees, opacity in percent — AE units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transform {
+    pub anchor: [Property; 3],
+    pub position: [Property; 3],
+    pub scale: [Property; 3],
+    pub rotation: [Property; 3],
+    pub opacity: Property,
+}
+
+impl Transform {
+    pub fn new(center_x: f64, center_y: f64) -> Transform {
+        Transform {
+            anchor: [Property::new(0.0), Property::new(0.0), Property::new(0.0)],
+            position: [
+                Property::new(center_x),
+                Property::new(center_y),
+                Property::new(0.0),
+            ],
+            scale: [
+                Property::new(100.0),
+                Property::new(100.0),
+                Property::new(100.0),
+            ],
+            rotation: [Property::new(0.0), Property::new(0.0), Property::new(0.0)],
+            opacity: Property::new(100.0),
+        }
+    }
+
+    pub fn anchor_at(&self, t: f64) -> Vec3 {
+        eval3(&self.anchor, t)
+    }
+    pub fn position_at(&self, t: f64) -> Vec3 {
+        eval3(&self.position, t)
+    }
+    pub fn scale_at(&self, t: f64) -> Vec3 {
+        eval3(&self.scale, t).scale(0.01)
+    }
+    pub fn rotation_at(&self, t: f64) -> Vec3 {
+        eval3(&self.rotation, t)
+    }
+    pub fn opacity_at(&self, t: f64) -> f64 {
+        (self.opacity.eval(t) / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn matrix_at(&self, t: f64) -> Mat4 {
+        Mat4::compose(
+            self.position_at(t),
+            self.rotation_at(t),
+            self.scale_at(t),
+            self.anchor_at(t),
+        )
+    }
+}
+
+pub fn eval3(p: &[Property; 3], t: f64) -> Vec3 {
+    Vec3::new(p[0].eval(t), p[1].eval(t), p[2].eval(t))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraData {
+    pub focal_mm: Property,
+    /// Point of interest (two-node camera when `use_target`).
+    pub target: [Property; 3],
+    pub use_target: bool,
+    pub dof_enabled: bool,
+    /// Focus distance in px from the camera.
+    pub focus_distance: Property,
+    /// Blur strength multiplier (0..=4).
+    pub dof_strength: Property,
+}
+
+impl Default for CameraData {
+    fn default() -> Self {
+        CameraData {
+            focal_mm: Property::new(50.0),
+            target: [Property::new(0.0), Property::new(0.0), Property::new(0.0)],
+            use_target: true,
+            dof_enabled: false,
+            focus_distance: Property::new(2666.0),
+            dof_strength: Property::new(1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskMode {
+    Add,
+    Subtract,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MaskShape {
+    Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    Ellipse {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    /// Bezier path in layer-local coordinates. Each vertex:
+    /// (point, in-handle offset, out-handle offset).
+    Path {
+        points: Vec<([f64; 2], [f64; 2], [f64; 2])>,
+        closed: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    pub id: Id,
+    pub name: String,
+    pub mode: MaskMode,
+    pub shape: MaskShape,
+    /// Feather radius in px.
+    pub feather: f64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffectKind {
+    GaussianBlur,
+    Glow,
+    ColorAdjust,
+    Posterize,
+    Threshold,
+    Duotone,
+    RgbShift,
+    Pixelate,
+    Invert,
+    Sharpen,
+    Halftone,
+    Glitch,
+    Kaleidoscope,
+    WaveWarp,
+    FilmGrain,
+    Vignette,
+    DropShadow,
+    ChromaKey,
+    LumaKey,
+    HueKey,
+    Extrude,
+    CornerPin,
+    MeshWarp,
+    FractalNoise,
+    TurbulentDisplace,
+    FourColorGradient,
+    LensFlare,
+    PosterizeTime,
+}
+
+impl EffectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectKind::GaussianBlur => "ガウスブラー",
+            EffectKind::Glow => "グロー",
+            EffectKind::ColorAdjust => "色調補正",
+            EffectKind::Posterize => "ポスタリゼーション",
+            EffectKind::Threshold => "二値化",
+            EffectKind::Duotone => "デュオトーン",
+            EffectKind::RgbShift => "RGBずれ",
+            EffectKind::Pixelate => "モザイク",
+            EffectKind::Invert => "反転",
+            EffectKind::Sharpen => "シャープ",
+            EffectKind::Halftone => "ハーフトーン",
+            EffectKind::Glitch => "グリッチ",
+            EffectKind::Kaleidoscope => "万華鏡",
+            EffectKind::WaveWarp => "波形ワープ",
+            EffectKind::FilmGrain => "フィルムグレイン",
+            EffectKind::Vignette => "ビネット",
+            EffectKind::DropShadow => "ドロップシャドウ",
+            EffectKind::ChromaKey => "クロマキー",
+            EffectKind::LumaKey => "ルミナンスキー",
+            EffectKind::HueKey => "カラーレンジ（色相）",
+            EffectKind::Extrude => "押し出し／金属エンボス",
+            EffectKind::CornerPin => "コーナーピン",
+            EffectKind::MeshWarp => "メッシュ変形",
+            EffectKind::FractalNoise => "フラクタルノイズ",
+            EffectKind::TurbulentDisplace => "タービュレントディスプレイス",
+            EffectKind::FourColorGradient => "4色グラデーション",
+            EffectKind::LensFlare => "レンズフレア",
+            EffectKind::PosterizeTime => "ポスタライズタイム",
+        }
+    }
+    /// (name, default, min, max) for each parameter.
+    pub fn param_defs(self) -> &'static [(&'static str, f64, f64, f64)] {
+        match self {
+            EffectKind::GaussianBlur => &[("ぼかし量", 8.0, 0.0, 200.0)],
+            EffectKind::Glow => &[
+                ("半径", 24.0, 0.0, 200.0),
+                ("強さ", 1.0, 0.0, 4.0),
+                ("しきい値", 0.5, 0.0, 1.0),
+            ],
+            EffectKind::ColorAdjust => &[
+                ("明るさ", 0.0, -1.0, 1.0),
+                ("コントラスト", 0.0, -1.0, 1.0),
+                ("彩度", 0.0, -1.0, 2.0),
+                ("色相", 0.0, -180.0, 180.0),
+            ],
+            EffectKind::Posterize => &[("階調数", 4.0, 2.0, 32.0)],
+            EffectKind::Threshold => &[("しきい値", 0.5, 0.0, 1.0)],
+            EffectKind::Duotone => &[
+                ("暗部 R", 0.05, 0.0, 1.0),
+                ("暗部 G", 0.0, 0.0, 1.0),
+                ("暗部 B", 0.25, 0.0, 1.0),
+                ("明部 R", 1.0, 0.0, 1.0),
+                ("明部 G", 0.85, 0.0, 1.0),
+                ("明部 B", 0.2, 0.0, 1.0),
+            ],
+            EffectKind::RgbShift => &[
+                ("ずれ X", 8.0, -100.0, 100.0),
+                ("ずれ Y", 0.0, -100.0, 100.0),
+            ],
+            EffectKind::Pixelate => &[("ブロックサイズ", 16.0, 1.0, 128.0)],
+            EffectKind::Invert => &[("量", 1.0, 0.0, 1.0)],
+            EffectKind::Sharpen => &[("量", 1.0, 0.0, 4.0)],
+            EffectKind::Halftone => &[("ドットサイズ", 10.0, 3.0, 60.0), ("角度", 15.0, 0.0, 90.0)],
+            EffectKind::Glitch => &[("量", 0.6, 0.0, 1.0), ("スライス高さ", 24.0, 2.0, 200.0), ("RGBずれ", 14.0, 0.0, 80.0), ("シード", 1.0, 0.0, 999.0)],
+            EffectKind::Kaleidoscope => &[("分割数", 8.0, 2.0, 32.0), ("回転", 0.0, -180.0, 180.0)],
+            EffectKind::WaveWarp => &[("振幅", 24.0, 0.0, 200.0), ("波長", 160.0, 20.0, 1000.0), ("速度", 1.0, -5.0, 5.0)],
+            EffectKind::FilmGrain => &[("量", 0.18, 0.0, 1.0), ("シード", 1.0, 0.0, 999.0)],
+            EffectKind::Vignette => &[("量", 0.55, 0.0, 1.0), ("半径", 0.75, 0.1, 1.5)],
+            EffectKind::DropShadow => &[("距離 X", 14.0, -200.0, 200.0), ("距離 Y", 14.0, -200.0, 200.0), ("ぼかし", 10.0, 0.0, 100.0), ("不透明度", 0.65, 0.0, 1.0)],
+            EffectKind::ChromaKey => &[("キー R", 0.0, 0.0, 1.0), ("キー G", 1.0, 0.0, 1.0), ("キー B", 0.0, 0.0, 1.0), ("許容", 0.35, 0.0, 1.5), ("柔らかさ", 0.15, 0.0, 1.0), ("スピル除去", 0.7, 0.0, 1.0)],
+            EffectKind::LumaKey => &[("しきい値", 0.25, 0.0, 1.0), ("柔らかさ", 0.15, 0.0, 1.0), ("反転", 0.0, 0.0, 1.0)],
+            EffectKind::HueKey => &[("色相", 120.0, 0.0, 360.0), ("範囲", 40.0, 0.0, 180.0), ("柔らかさ", 20.0, 0.0, 180.0), ("スピル除去", 0.5, 0.0, 1.0)],
+            EffectKind::Extrude => &[("深度", 28.0, 0.0, 200.0), ("角度", 135.0, 0.0, 360.0), ("ベベル", 0.5, 0.0, 1.0), ("側面 R", 0.25, 0.0, 1.0), ("側面 G", 0.25, 0.0, 1.0), ("側面 B", 0.3, 0.0, 1.0), ("金属質感", 0.7, 0.0, 1.0), ("ハイライト", 0.6, 0.0, 1.0)],
+            EffectKind::CornerPin => &[("左上 X", 0.0, -1000.0, 1000.0), ("左上 Y", 0.0, -1000.0, 1000.0), ("右上 X", 0.0, -1000.0, 1000.0), ("右上 Y", 0.0, -1000.0, 1000.0), ("右下 X", 0.0, -1000.0, 1000.0), ("右下 Y", 0.0, -1000.0, 1000.0), ("左下 X", 0.0, -1000.0, 1000.0), ("左下 Y", 0.0, -1000.0, 1000.0)],
+            EffectKind::MeshWarp => &[("左上 X", 0.0, -500.0, 500.0), ("左上 Y", 0.0, -500.0, 500.0), ("上 X", 0.0, -500.0, 500.0), ("上 Y", 0.0, -500.0, 500.0), ("右上 X", 0.0, -500.0, 500.0), ("右上 Y", 0.0, -500.0, 500.0), ("左 X", 0.0, -500.0, 500.0), ("左 Y", 0.0, -500.0, 500.0), ("中央 X", 0.0, -500.0, 500.0), ("中央 Y", 0.0, -500.0, 500.0), ("右 X", 0.0, -500.0, 500.0), ("右 Y", 0.0, -500.0, 500.0), ("左下 X", 0.0, -500.0, 500.0), ("左下 Y", 0.0, -500.0, 500.0), ("下 X", 0.0, -500.0, 500.0), ("下 Y", 0.0, -500.0, 500.0), ("右下 X", 0.0, -500.0, 500.0), ("右下 Y", 0.0, -500.0, 500.0)],
+            // スケール = 特徴サイズ (px)。展開をキーフレームすると
+            // ノイズがモーフィングする (時間方向のサンプル位置)。
+            EffectKind::FractalNoise => &[("スケール", 120.0, 4.0, 1000.0), ("コントラスト", 1.0, 0.0, 3.0), ("明るさ", 0.0, -1.0, 1.0), ("オクターブ", 4.0, 1.0, 8.0), ("展開", 0.0, -100.0, 100.0), ("不透明度", 1.0, 0.0, 1.0)],
+            EffectKind::TurbulentDisplace => &[("量", 30.0, 0.0, 200.0), ("サイズ", 120.0, 4.0, 1000.0), ("複雑さ", 3.0, 1.0, 8.0), ("展開", 0.0, -100.0, 100.0)],
+            EffectKind::FourColorGradient => &[
+                ("左上 R", 1.0, 0.0, 1.0), ("左上 G", 0.2, 0.0, 1.0), ("左上 B", 0.2, 0.0, 1.0),
+                ("右上 R", 0.2, 0.0, 1.0), ("右上 G", 0.8, 0.0, 1.0), ("右上 B", 1.0, 0.0, 1.0),
+                ("右下 R", 1.0, 0.0, 1.0), ("右下 G", 0.85, 0.0, 1.0), ("右下 B", 0.2, 0.0, 1.0),
+                ("左下 R", 0.3, 0.0, 1.0), ("左下 G", 0.2, 0.0, 1.0), ("左下 B", 0.9, 0.0, 1.0),
+                ("不透明度", 1.0, 0.0, 1.0),
+            ],
+            // 位置はレイヤーサイズに対する %、サイズも % (100 = 標準)。
+            EffectKind::LensFlare => &[("位置 X", 50.0, -50.0, 150.0), ("位置 Y", 50.0, -50.0, 150.0), ("明るさ", 1.0, 0.0, 3.0), ("サイズ", 100.0, 10.0, 400.0)],
+            // コンポの fps 以上では無効 (中立)。renderer がサンプル
+            // 時刻を量子化するので apply_effect 単体では何もしない。
+            EffectKind::PosterizeTime => &[("フレームレート", 8.0, 1.0, 60.0)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectParam {
+    pub name: String,
+    pub prop: Property,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub id: Id,
+    pub kind: EffectKind,
+    pub enabled: bool,
+    pub params: Vec<EffectParam>,
+}
+
+impl EffectKind {
+    pub const ALL: [EffectKind; 28] = [
+        EffectKind::GaussianBlur,
+        EffectKind::Glow,
+        EffectKind::ColorAdjust,
+        EffectKind::Posterize,
+        EffectKind::Threshold,
+        EffectKind::Duotone,
+        EffectKind::RgbShift,
+        EffectKind::Pixelate,
+        EffectKind::Invert,
+        EffectKind::Sharpen,
+        EffectKind::Halftone,
+        EffectKind::Glitch,
+        EffectKind::Kaleidoscope,
+        EffectKind::WaveWarp,
+        EffectKind::FilmGrain,
+        EffectKind::Vignette,
+        EffectKind::DropShadow,
+        EffectKind::ChromaKey,
+        EffectKind::LumaKey,
+        EffectKind::HueKey,
+        EffectKind::Extrude,
+        EffectKind::CornerPin,
+        EffectKind::MeshWarp,
+        EffectKind::FractalNoise,
+        EffectKind::TurbulentDisplace,
+        EffectKind::FourColorGradient,
+        EffectKind::LensFlare,
+        EffectKind::PosterizeTime,
+    ];
+    pub fn category(self) -> &'static str {
+        match self {
+            EffectKind::GaussianBlur | EffectKind::Sharpen => "ブラー＆シャープ",
+            EffectKind::Glow | EffectKind::DropShadow => "描画",
+            EffectKind::ColorAdjust | EffectKind::Posterize | EffectKind::Threshold
+            | EffectKind::Duotone | EffectKind::Invert => "カラー補正",
+            EffectKind::RgbShift | EffectKind::Glitch | EffectKind::Pixelate
+            | EffectKind::WaveWarp | EffectKind::Kaleidoscope => "ディストーション",
+            EffectKind::Halftone | EffectKind::FilmGrain | EffectKind::Vignette => "スタイライズ",
+            EffectKind::ChromaKey | EffectKind::LumaKey | EffectKind::HueKey => "キーイング",
+            EffectKind::Extrude => "描画",
+            EffectKind::CornerPin | EffectKind::MeshWarp
+            | EffectKind::TurbulentDisplace => "ディストーション",
+            EffectKind::FractalNoise => "ノイズ＆グレイン",
+            EffectKind::FourColorGradient | EffectKind::LensFlare => "描画",
+            EffectKind::PosterizeTime => "時間",
+        }
+    }
+}
+
+impl Effect {
+    pub fn new(id: Id, kind: EffectKind) -> Effect {
+        Effect {
+            id,
+            kind,
+            enabled: true,
+            params: kind
+                .param_defs()
+                .iter()
+                .map(|(name, def, _, _)| EffectParam {
+                    name: name.to_string(),
+                    prop: Property::new(*def),
+                })
+                .collect(),
+        }
+    }
+    pub fn param_at(&self, idx: usize, t: f64) -> f64 {
+        self.params.get(idx).map(|p| p.prop.eval(t)).unwrap_or(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RepeaterMode {
+    #[default]
+    Grid,
+    Radial,
+}
+
+/// Tile/repeater: draw the layer in a grid (pattern backgrounds)
+/// or radially around the centre.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Repeater {
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: RepeaterMode,
+    /// Radial: copy count, radius (px), start angle (deg).
+    #[serde(default = "radial_count_default")]
+    pub radial_count: u32,
+    #[serde(default = "radial_radius_default")]
+    pub radial_radius: f64,
+    #[serde(default)]
+    pub radial_start_deg: f64,
+    pub count_x: u32,
+    pub count_y: u32,
+    pub spacing_x: f64,
+    pub spacing_y: f64,
+    /// Extra rotation (deg) per step away from the centre cell.
+    pub rotation_step: f64,
+    /// Scale multiplier per step away from the centre cell.
+    pub scale_decay: f64,
+    /// Opacity multiplier per step away from the centre cell.
+    pub opacity_decay: f64,
+}
+
+fn radial_count_default() -> u32 { 8 }
+fn radial_radius_default() -> f64 { 300.0 }
+impl Default for Repeater {
+    fn default() -> Self {
+        Repeater {
+            enabled: false,
+            mode: RepeaterMode::Grid,
+            radial_count: 8,
+            radial_radius: 300.0,
+            radial_start_deg: 0.0,
+            count_x: 5,
+            count_y: 3,
+            spacing_x: 320.0,
+            spacing_y: 320.0,
+            rotation_step: 0.0,
+            scale_decay: 1.0,
+            opacity_decay: 1.0,
+        }
+    }
+}
+
+/// Echo: composite past states of the layer with decaying opacity
+/// (afterimage trails).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Echo {
+    pub enabled: bool,
+    pub samples: u32,
+    pub delay_frames: f64,
+    pub decay: f64,
+}
+
+impl Default for Echo {
+    fn default() -> Self {
+        Echo {
+            enabled: false,
+            samples: 5,
+            delay_frames: 2.0,
+            decay: 0.6,
+        }
+    }
+}
+
+/// 3D material options (AE-style): how light layers shade this
+/// layer and whether it casts / receives projected shadows.
+/// Only meaningful for 3D layers; ignored otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Material {
+    /// Ambient light response (floor brightness with lights present).
+    #[serde(default = "material_ambient_default")]
+    pub ambient: f64,
+    /// Diffuse response to light direction (N·L).
+    #[serde(default = "material_diffuse_default")]
+    pub diffuse: f64,
+    /// Specular highlight strength (half-vector approximation).
+    #[serde(default)]
+    pub specular: f64,
+    /// Specular exponent; larger = tighter highlight.
+    #[serde(default = "material_shininess_default")]
+    pub shininess: f64,
+    /// Cast a projected shadow onto receiving layers behind.
+    #[serde(default)]
+    pub casts_shadow: bool,
+    /// Receive shadows from casting layers in front.
+    #[serde(default = "default_true")]
+    pub receives_shadow: bool,
+}
+
+fn material_ambient_default() -> f64 { 0.35 }
+fn material_diffuse_default() -> f64 { 1.0 }
+fn material_shininess_default() -> f64 { 24.0 }
+
+impl Default for Material {
+    fn default() -> Self {
+        Material {
+            ambient: material_ambient_default(),
+            diffuse: material_diffuse_default(),
+            specular: 0.0,
+            shininess: material_shininess_default(),
+            casts_shadow: false,
+            receives_shadow: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: Id,
+    pub name: String,
+    pub kind: LayerKind,
+    pub visible: bool,
+    pub locked: bool,
+    pub is_3d: bool,
+    pub parent: Option<Id>,
+    /// In/out points in comp frames (out exclusive).
+    pub in_frame: f64,
+    pub out_frame: f64,
+    /// Source start offset in frames (for video/audio).
+    pub start_offset: f64,
+    pub blend: BlendMode,
+    pub transform: Transform,
+    pub camera: Option<CameraData>,
+    pub masks: Vec<Mask>,
+    pub effects: Vec<Effect>,
+    /// Audio volume percent (audio + video layers).
+    pub volume: Property,
+    pub repeater: Repeater,
+    pub echo: Echo,
+    /// Time remap: when enabled, the property value is the source
+    /// frame to show at the current comp frame (video/audio/comp).
+    pub time_remap_enabled: bool,
+    pub time_remap: Property,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default = "default_true")]
+    pub motion_blur: bool,
+    #[serde(default)]
+    pub track_matte: Option<TrackMatte>,
+    /// Freeze frame: always show this source frame.
+    #[serde(default)]
+    pub freeze_enabled: bool,
+    #[serde(default)]
+    pub freeze_frame: f64,
+    /// Guide layer: never rendered (not even as solo / track-matte
+    /// source), but still works as a parent. Timeline-only aid.
+    #[serde(default)]
+    pub guide: bool,
+    /// Shy layer: hidden in the timeline UI only; renders normally.
+    #[serde(default)]
+    pub shy: bool,
+    /// Layer markers (comp-frame positions with labels).
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    /// 3D material / shadow options.
+    #[serde(default)]
+    pub material: Material,
+}
+fn default_true() -> bool { true }
+
+impl Layer {
+    pub fn new(id: Id, name: String, kind: LayerKind, comp: &Composition) -> Layer {
+        let mut transform = Transform::new(comp.width as f64 / 2.0, comp.height as f64 / 2.0);
+        let is_camera = matches!(kind, LayerKind::Camera);
+        let is_model = matches!(kind, LayerKind::Model { .. });
+        let camera = if is_camera {
+            let zoom = zoom_for_focal(50.0, comp.width as f64);
+            transform.position = [
+                Property::new(comp.width as f64 / 2.0),
+                Property::new(comp.height as f64 / 2.0),
+                Property::new(-zoom),
+            ];
+            let mut cam = CameraData::default();
+            cam.target = [
+                Property::new(comp.width as f64 / 2.0),
+                Property::new(comp.height as f64 / 2.0),
+                Property::new(0.0),
+            ];
+            cam.focus_distance = Property::new(zoom);
+            Some(cam)
+        } else {
+            None
+        };
+        Layer {
+            id,
+            name,
+            kind,
+            visible: true,
+            locked: false,
+            is_3d: is_camera || is_model,
+            parent: None,
+            in_frame: 0.0,
+            out_frame: comp.duration_frames as f64,
+            start_offset: 0.0,
+            blend: BlendMode::Normal,
+            transform,
+            camera,
+            masks: Vec::new(),
+            effects: Vec::new(),
+            volume: Property::new(100.0),
+            repeater: Repeater::default(),
+            echo: Echo::default(),
+            time_remap_enabled: false,
+            time_remap: Property::new(0.0),
+            solo: false,
+            motion_blur: true,
+            track_matte: None,
+            freeze_enabled: false,
+            freeze_frame: 0.0,
+            guide: false,
+            shy: false,
+            markers: Vec::new(),
+            material: Material::default(),
+        }
+    }
+
+    /// Source frame for video/audio/comp layers at comp frame `t`.
+    pub fn source_frame_at(&self, t: f64) -> f64 {
+        if self.freeze_enabled {
+            self.freeze_frame
+        } else if self.time_remap_enabled {
+            self.time_remap.eval(t)
+        } else {
+            (t - self.in_frame) + self.start_offset
+        }
+    }
+
+    pub fn active_at(&self, t: f64) -> bool {
+        self.visible && t >= self.in_frame && t < self.out_frame
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub frame: f64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Composition {
+    pub id: Id,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_frames: i64,
+    pub background: [f64; 4],
+    /// Top-first (index 0 = front).
+    pub layers: Vec<Layer>,
+    pub markers: Vec<Marker>,
+    pub motion_blur_enabled: bool,
+    /// Shutter angle in degrees (180 = half the frame interval).
+    pub shutter_angle: f64,
+    pub motion_blur_samples: u32,
+}
+
+impl Composition {
+    pub fn new(id: Id, name: String) -> Composition {
+        Composition {
+            id,
+            name,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            duration_frames: 300,
+            background: [0.0, 0.0, 0.0, 1.0],
+            layers: Vec::new(),
+            markers: Vec::new(),
+            motion_blur_enabled: false,
+            shutter_angle: 180.0,
+            motion_blur_samples: 8,
+        }
+    }
+
+    pub fn layer(&self, id: Id) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+    pub fn layer_mut(&mut self, id: Id) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+    pub fn layer_index(&self, id: Id) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    /// First visible camera layer (top-most wins, AE-style).
+    pub fn active_camera(&self) -> Option<&Layer> {
+        self.layers
+            .iter()
+            .find(|l| matches!(l.kind, LayerKind::Camera) && l.visible)
+    }
+
+    pub fn active_camera_at(&self, t: f64) -> Option<&Layer> {
+        self.layers
+            .iter()
+            .find(|l| matches!(l.kind, LayerKind::Camera) && l.active_at(t))
+    }
+
+    /// World matrix of a layer including the parent chain. Cycles in
+    /// stored data are cut off instead of recursing forever.
+    pub fn world_matrix(&self, layer_id: Id, t: f64) -> Mat4 {
+        let mut chain: Vec<&Layer> = Vec::new();
+        let mut seen: HashSet<Id> = HashSet::new();
+        let mut cur = self.layer(layer_id);
+        while let Some(l) = cur {
+            if !seen.insert(l.id) {
+                break;
+            }
+            chain.push(l);
+            cur = l.parent.and_then(|p| self.layer(p));
+        }
+        let mut m = Mat4::identity();
+        for l in chain.iter().rev() {
+            m = m.mul(l.transform.matrix_at(t));
+        }
+        m
+    }
+
+    /// Effective opacity including parents.
+    pub fn world_opacity(&self, layer_id: Id, t: f64) -> f64 {
+        let mut opacity = 1.0;
+        let mut seen: HashSet<Id> = HashSet::new();
+        let mut cur = self.layer(layer_id);
+        while let Some(l) = cur {
+            if !seen.insert(l.id) {
+                break;
+            }
+            opacity *= l.transform.opacity_at(t);
+            cur = l.parent.and_then(|p| self.layer(p));
+        }
+        opacity
+    }
+
+    /// Camera basis for rendering at time `t`. Without a camera
+    /// layer, the default AE camera (50mm at z=-zoom) is used, which
+    /// makes 2D layers render at authored size.
+    pub fn camera_basis(&self, t: f64) -> CameraBasis {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        match self.active_camera_at(t) {
+            Some(cam_layer) => {
+                let cam = cam_layer.camera.clone().unwrap_or_default();
+                let zoom = zoom_for_focal(cam.focal_mm.eval(t).max(1.0), w);
+                let world = self.world_matrix(cam_layer.id, t);
+                let position = world.origin();
+                if cam.use_target {
+                    // Target is in comp space; when the camera is
+                    // parented, the parent transform moves both the
+                    // camera and (for a rig) should move the target
+                    // too — AE keeps the target in comp space, so a
+                    // parented camera orbits its target. We follow
+                    // AE: target stays where authored.
+                    let target = eval3(&cam.target, t);
+                    let roll = cam_layer.transform.rotation[2].eval(t);
+                    CameraBasis::look_at(position, target, roll, zoom)
+                } else {
+                    // Orientation from the world matrix basis.
+                    let right = world.basis_x().normalize();
+                    let down = world.basis_y().normalize();
+                    let forward = world.basis_z().normalize();
+                    if right.length() < 0.5 || forward.length() < 0.5 {
+                        CameraBasis::from_rotation(
+                            position,
+                            cam_layer.transform.rotation_at(t),
+                            zoom,
+                        )
+                    } else {
+                        CameraBasis {
+                            position,
+                            right,
+                            up: down.scale(-1.0),
+                            forward,
+                            zoom,
+                        }
+                    }
+                }
+            }
+            None => {
+                let zoom = zoom_for_focal(50.0, w);
+                CameraBasis::look_at(
+                    Vec3::new(w / 2.0, h / 2.0, -zoom),
+                    Vec3::new(w / 2.0, h / 2.0, 0.0),
+                    0.0,
+                    zoom,
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    pub name: String,
+    pub assets: Vec<Asset>,
+    pub compositions: Vec<Composition>,
+    pub active_comp: Option<Id>,
+    pub next_id: Id,
+}
+
+impl Project {
+    pub const CURRENT_VERSION: u32 = 1;
+
+    pub fn new(name: String) -> Project {
+        let mut p = Project {
+            version: Self::CURRENT_VERSION,
+            name,
+            assets: Vec::new(),
+            compositions: Vec::new(),
+            active_comp: None,
+            next_id: 1,
+        };
+        let comp_id = p.alloc_id();
+        p.compositions
+            .push(Composition::new(comp_id, "コンポジション 1".into()));
+        p.active_comp = Some(comp_id);
+        p
+    }
+
+    pub fn alloc_id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn asset(&self, id: Id) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.id == id)
+    }
+    pub fn comp(&self, id: Id) -> Option<&Composition> {
+        self.compositions.iter().find(|c| c.id == id)
+    }
+    pub fn comp_mut(&mut self, id: Id) -> Option<&mut Composition> {
+        self.compositions.iter_mut().find(|c| c.id == id)
+    }
+    pub fn active_comp(&self) -> Option<&Composition> {
+        self.active_comp.and_then(|id| self.comp(id))
+    }
+
+    /// Structural problems (dangling references, parent cycles,
+    /// precomp cycles). Empty = healthy.
+    pub fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for comp in &self.compositions {
+            for layer in &comp.layers {
+                match &layer.kind {
+                    LayerKind::Image { asset }
+                    | LayerKind::Video { asset, .. }
+                    | LayerKind::Audio { asset }
+                    | LayerKind::Model { asset, .. } => {
+                        if self.asset(*asset).is_none() {
+                            problems
+                                .push(format!("レイヤー「{}」の素材が見つかりません", layer.name));
+                        }
+                    }
+                    LayerKind::Comp { comp: inner } => {
+                        if self.comp(*inner).is_none() {
+                            problems.push(format!(
+                                "レイヤー「{}」のプリコンポーズ先が見つかりません",
+                                layer.name
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                if let LayerKind::Model { data, .. } = &layer.kind {
+                    match data.env_source {
+                        EnvSource::Layer(id) if comp.layer(id).is_none() => problems
+                            .push(format!("レイヤー「{}」の環境ソースが見つかりません", layer.name)),
+                        EnvSource::Asset(id) if self.asset(id).is_none() => problems
+                            .push(format!("レイヤー「{}」の環境素材が見つかりません", layer.name)),
+                        EnvSource::Comp(id) if self.comp(id).is_none() => problems
+                            .push(format!("レイヤー「{}」の環境コンポが見つかりません", layer.name)),
+                        _ => {}
+                    }
+                }
+                if let Some(parent) = layer.parent {
+                    if comp.layer(parent).is_none() {
+                        problems.push(format!("レイヤー「{}」の親が見つかりません", layer.name));
+                    }
+                }
+                if let Some(m) = layer.track_matte {
+                    if comp.layer(m.layer).is_none() {
+                        problems.push(format!("レイヤー「{}」のトラックマット元が見つかりません", layer.name));
+                    }
+                }
+            }
+        }
+        // Precomp cycle check via DFS.
+        fn visit(
+            project: &Project,
+            comp_id: Id,
+            stack: &mut Vec<Id>,
+            done: &mut std::collections::HashSet<Id>,
+            problems: &mut Vec<String>,
+        ) {
+            if stack.contains(&comp_id) {
+                problems.push("プリコンポーズが循環しています".into());
+                return;
+            }
+            if done.contains(&comp_id) {
+                return; // shared subtrees are checked once (linear)
+            }
+            if let Some(comp) = project.comp(comp_id) {
+                stack.push(comp_id);
+                for layer in &comp.layers {
+                    if let LayerKind::Comp { comp: inner } = layer.kind {
+                        visit(project, inner, stack, done, problems);
+                    }
+                }
+                stack.pop();
+                done.insert(comp_id);
+            }
+        }
+        let mut done = std::collections::HashSet::new();
+        for comp in &self.compositions {
+            visit(self, comp.id, &mut Vec::new(), &mut done, &mut problems);
+        }
+        problems.sort();
+        problems.dedup();
+        problems
+    }
+}
+
+/// Address of one animatable channel inside a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PropPath {
+    Anchor(usize),
+    Position(usize),
+    Scale(usize),
+    Rotation(usize),
+    Opacity,
+    Volume,
+    TimeRemap,
+    CameraFocal,
+    CameraTarget(usize),
+    CameraFocus,
+    CameraDofStrength,
+    EffectParam { effect: Id, index: usize },
+    TextAnimatorProgress,
+    TrimStart,
+    TrimEnd,
+    TrimOffset,
+    ModelMetallic,
+    ModelRoughness,
+    ModelReflection,
+    ModelEnvIntensity,
+    ModelEnvRotation,
+}
+
+impl PropPath {
+    pub fn label(&self) -> String {
+        const AXIS: [&str; 3] = ["X", "Y", "Z"];
+        match self {
+            PropPath::Anchor(i) => format!("アンカーポイント {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::Position(i) => format!("位置 {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::Scale(i) => format!("スケール {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::Rotation(i) => format!("回転 {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::Opacity => "不透明度".into(),
+            PropPath::Volume => "音量".into(),
+            PropPath::TimeRemap => "タイムリマップ".into(),
+            PropPath::CameraFocal => "焦点距離".into(),
+            PropPath::CameraTarget(i) => format!("目標点 {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::CameraFocus => "フォーカス距離".into(),
+            PropPath::CameraDofStrength => "被写界深度の強さ".into(),
+            PropPath::EffectParam { .. } => "エフェクト".into(),
+            PropPath::TextAnimatorProgress => "テキストアニメーター進行".into(),
+            PropPath::TrimStart => "トリムパス開始".into(),
+            PropPath::TrimEnd => "トリムパス終了".into(),
+            PropPath::TrimOffset => "トリムパスオフセット".into(),
+            PropPath::ModelMetallic => "金属度".into(),
+            PropPath::ModelRoughness => "粗さ".into(),
+            PropPath::ModelReflection => "反射の強さ".into(),
+            PropPath::ModelEnvIntensity => "環境ライト".into(),
+            PropPath::ModelEnvRotation => "環境の回転".into(),
+        }
+    }
+}
+
+impl Layer {
+    pub fn prop(&self, path: PropPath) -> Option<&Property> {
+        match path {
+            PropPath::Anchor(i) => self.transform.anchor.get(i),
+            PropPath::Position(i) => self.transform.position.get(i),
+            PropPath::Scale(i) => self.transform.scale.get(i),
+            PropPath::Rotation(i) => self.transform.rotation.get(i),
+            PropPath::Opacity => Some(&self.transform.opacity),
+            PropPath::Volume => Some(&self.volume),
+            PropPath::TimeRemap => Some(&self.time_remap),
+            PropPath::CameraFocal => self.camera.as_ref().map(|c| &c.focal_mm),
+            PropPath::CameraTarget(i) => self.camera.as_ref().and_then(|c| c.target.get(i)),
+            PropPath::CameraFocus => self.camera.as_ref().map(|c| &c.focus_distance),
+            PropPath::CameraDofStrength => self.camera.as_ref().map(|c| &c.dof_strength),
+            PropPath::EffectParam { effect, index } => self
+                .effects
+                .iter()
+                .find(|e| e.id == effect)
+                .and_then(|e| e.params.get(index))
+                .map(|p| &p.prop),
+            PropPath::TextAnimatorProgress => match &self.kind {
+                LayerKind::Text(d) => Some(&d.animator.progress),
+                _ => None,
+            },
+            PropPath::TrimStart => match &self.kind {
+                LayerKind::Shape(d) => Some(&d.trim_start),
+                _ => None,
+            },
+            PropPath::TrimEnd => match &self.kind {
+                LayerKind::Shape(d) => Some(&d.trim_end),
+                _ => None,
+            },
+            PropPath::TrimOffset => match &self.kind {
+                LayerKind::Shape(d) => Some(&d.trim_offset),
+                _ => None,
+            },
+            PropPath::ModelMetallic => match &self.kind {
+                LayerKind::Model { data, .. } => Some(&data.metallic),
+                _ => None,
+            },
+            PropPath::ModelRoughness => match &self.kind {
+                LayerKind::Model { data, .. } => Some(&data.roughness),
+                _ => None,
+            },
+            PropPath::ModelReflection => match &self.kind {
+                LayerKind::Model { data, .. } => Some(&data.reflection),
+                _ => None,
+            },
+            PropPath::ModelEnvIntensity => match &self.kind {
+                LayerKind::Model { data, .. } => Some(&data.env_intensity),
+                _ => None,
+            },
+            PropPath::ModelEnvRotation => match &self.kind {
+                LayerKind::Model { data, .. } => Some(&data.env_rotation),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn prop_mut(&mut self, path: PropPath) -> Option<&mut Property> {
+        match path {
+            PropPath::Anchor(i) => self.transform.anchor.get_mut(i),
+            PropPath::Position(i) => self.transform.position.get_mut(i),
+            PropPath::Scale(i) => self.transform.scale.get_mut(i),
+            PropPath::Rotation(i) => self.transform.rotation.get_mut(i),
+            PropPath::Opacity => Some(&mut self.transform.opacity),
+            PropPath::Volume => Some(&mut self.volume),
+            PropPath::TimeRemap => Some(&mut self.time_remap),
+            PropPath::CameraFocal => self.camera.as_mut().map(|c| &mut c.focal_mm),
+            PropPath::CameraTarget(i) => self.camera.as_mut().and_then(|c| c.target.get_mut(i)),
+            PropPath::CameraFocus => self.camera.as_mut().map(|c| &mut c.focus_distance),
+            PropPath::CameraDofStrength => self.camera.as_mut().map(|c| &mut c.dof_strength),
+            PropPath::EffectParam { effect, index } => self
+                .effects
+                .iter_mut()
+                .find(|e| e.id == effect)
+                .and_then(|e| e.params.get_mut(index))
+                .map(|p| &mut p.prop),
+            PropPath::TextAnimatorProgress => match &mut self.kind {
+                LayerKind::Text(d) => Some(&mut d.animator.progress),
+                _ => None,
+            },
+            PropPath::TrimStart => match &mut self.kind {
+                LayerKind::Shape(d) => Some(&mut d.trim_start),
+                _ => None,
+            },
+            PropPath::TrimEnd => match &mut self.kind {
+                LayerKind::Shape(d) => Some(&mut d.trim_end),
+                _ => None,
+            },
+            PropPath::TrimOffset => match &mut self.kind {
+                LayerKind::Shape(d) => Some(&mut d.trim_offset),
+                _ => None,
+            },
+            PropPath::ModelMetallic => match &mut self.kind {
+                LayerKind::Model { data, .. } => Some(&mut data.metallic),
+                _ => None,
+            },
+            PropPath::ModelRoughness => match &mut self.kind {
+                LayerKind::Model { data, .. } => Some(&mut data.roughness),
+                _ => None,
+            },
+            PropPath::ModelReflection => match &mut self.kind {
+                LayerKind::Model { data, .. } => Some(&mut data.reflection),
+                _ => None,
+            },
+            PropPath::ModelEnvIntensity => match &mut self.kind {
+                LayerKind::Model { data, .. } => Some(&mut data.env_intensity),
+                _ => None,
+            },
+            PropPath::ModelEnvRotation => match &mut self.kind {
+                LayerKind::Model { data, .. } => Some(&mut data.env_rotation),
+                _ => None,
+            },
+        }
+    }
+
+    /// Every animatable channel of this layer (expressions,
+    /// validation, baking).
+    pub fn all_prop_paths(&self) -> Vec<PropPath> {
+        let mut paths: Vec<PropPath> = self
+            .channel_groups()
+            .into_iter()
+            .flat_map(|(_, ps)| ps)
+            .collect();
+        for effect in &self.effects {
+            for index in 0..effect.params.len() {
+                paths.push(PropPath::EffectParam { effect: effect.id, index });
+            }
+        }
+        paths
+    }
+
+    /// All channels shown in the timeline property tree, grouped.
+    pub fn channel_groups(&self) -> Vec<(&'static str, Vec<PropPath>)> {
+        let mut groups: Vec<(&'static str, Vec<PropPath>)> = Vec::new();
+        if matches!(self.kind, LayerKind::Audio { .. }) {
+            groups.push(("オーディオ", vec![PropPath::Volume]));
+            return groups;
+        }
+        groups.push((
+            "トランスフォーム",
+            vec![
+                PropPath::Anchor(0),
+                PropPath::Anchor(1),
+                PropPath::Anchor(2),
+                PropPath::Position(0),
+                PropPath::Position(1),
+                PropPath::Position(2),
+                PropPath::Scale(0),
+                PropPath::Scale(1),
+                PropPath::Scale(2),
+                PropPath::Rotation(0),
+                PropPath::Rotation(1),
+                PropPath::Rotation(2),
+                PropPath::Opacity,
+            ],
+        ));
+        if matches!(self.kind, LayerKind::Text(_)) {
+            groups.push(("テキスト", vec![PropPath::TextAnimatorProgress]));
+        }
+        if matches!(self.kind, LayerKind::Shape(_)) {
+            groups.push(("トリムパス", vec![PropPath::TrimStart, PropPath::TrimEnd, PropPath::TrimOffset]));
+        }
+        if matches!(self.kind, LayerKind::Model { .. }) {
+            groups.push((
+                "3Dモデル",
+                vec![
+                    PropPath::ModelMetallic,
+                    PropPath::ModelRoughness,
+                    PropPath::ModelReflection,
+                    PropPath::ModelEnvIntensity,
+                    PropPath::ModelEnvRotation,
+                ],
+            ));
+        }
+        if self.camera.is_some() {
+            groups.push((
+                "カメラオプション",
+                vec![
+                    PropPath::CameraFocal,
+                    PropPath::CameraTarget(0),
+                    PropPath::CameraTarget(1),
+                    PropPath::CameraTarget(2),
+                    PropPath::CameraFocus,
+                    PropPath::CameraDofStrength,
+                ],
+            ));
+        }
+        if matches!(self.kind, LayerKind::Video { .. }) {
+            groups.push(("オーディオ", vec![PropPath::Volume]));
+        }
+        if matches!(
+            self.kind,
+            LayerKind::Video { .. } | LayerKind::Audio { .. } | LayerKind::Comp { .. }
+        ) {
+            groups.push(("時間", vec![PropPath::TimeRemap]));
+        }
+        groups
+    }
+}
