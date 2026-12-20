@@ -47,6 +47,21 @@ pub fn is_neutral(effect: &Effect, t: f64) -> bool {
         // Pixel-wise a no-op: the renderer quantises the layer's
         // sample time instead (see renderer::posterized_time).
         EffectKind::PosterizeTime => true,
+        EffectKind::AtmosphericFog => p(0) <= 0.001,
+        // Cloth: before/at the start frame nothing has moved, and
+        // with no wind, gravity or initial velocity there is no
+        // force to move it (turbulence alone does not count).
+        // t and the start parameter are layer-local frames.
+        EffectKind::Cloth => {
+            t <= p(10)
+                || (p(0).abs() <= 0.001
+                    && p(1).abs() <= 0.001
+                    && p(2).abs() <= 0.001
+                    && p(4).abs() <= 0.001
+                    && p(14).abs() <= 0.001
+                    && p(15).abs() <= 0.001
+                    && p(16).abs() <= 0.001)
+        }
         EffectKind::Posterize
         | EffectKind::Threshold
         | EffectKind::Duotone
@@ -58,8 +73,27 @@ pub fn is_neutral(effect: &Effect, t: f64) -> bool {
     }
 }
 
+/// Per-draw effect context (v0.10): cloth sim clock/phase and
+/// a distance-adjusted haze amount override. `None` fog amount
+/// uses the effect's authored 霞み量.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EffectContext {
+    pub cloth: crate::cloth::ClothContext,
+    pub fog_amount: Option<f64>,
+}
+
 pub fn apply_effect(frame: &mut Frame, effect: &Effect, t: f64) {
     apply_effect_padded(frame, effect, t, 0.0);
+}
+
+pub fn apply_effect_ctx(
+    frame: &mut Frame,
+    effect: &Effect,
+    t: f64,
+    pad: f64,
+    ctx: EffectContext,
+) {
+    apply_effect_inner(frame, effect, t, pad, ctx);
 }
 
 /// Like [`apply_effect`], but the frame carries a transparent
@@ -68,7 +102,24 @@ pub fn apply_effect(frame: &mut Frame, effect: &Effect, t: f64) {
 /// Coordinate-based effects (corner pin, mesh warp, generators)
 /// anchor to the original rect, not the padded frame.
 pub fn apply_effect_padded(frame: &mut Frame, effect: &Effect, t: f64, pad: f64) {
-    if is_neutral(effect, t) {
+    apply_effect_inner(frame, effect, t, pad, EffectContext::default());
+}
+
+fn apply_effect_inner(
+    frame: &mut Frame,
+    effect: &Effect,
+    t: f64,
+    pad: f64,
+    ctx: EffectContext,
+) {
+    let fog_override = match (effect.kind, ctx.fog_amount) {
+        (EffectKind::AtmosphericFog, Some(a)) => Some(a),
+        _ => None,
+    };
+    if fog_override.map(|a| a <= 0.001).unwrap_or(false) {
+        return;
+    }
+    if fog_override.is_none() && is_neutral(effect, t) {
         return;
     }
     let p = |i: usize| effect.param_at(i, t);
@@ -116,6 +167,10 @@ pub fn apply_effect_padded(frame: &mut Frame, effect: &Effect, t: f64, pad: f64)
         EffectKind::LensFlare => lens_flare(frame, p(0), p(1), p(2), p(3), pad),
         // Handled by the renderer (sample-time quantisation).
         EffectKind::PosterizeTime => {}
+        EffectKind::Cloth => crate::cloth::apply_cloth_ctx(frame, effect, t, pad, ctx.cloth),
+        EffectKind::AtmosphericFog => {
+            atmospheric_fog(frame, fog_override.unwrap_or_else(|| p(0)), [p(1), p(2), p(3)], p(4))
+        }
     }
 }
 
@@ -1241,6 +1296,32 @@ fn lens_flare(frame: &mut Frame, pos_x: f64, pos_y: f64, brightness: f64, size: 
                 }
                 c[3] = out_a;
             }
+        }
+    }
+}
+
+/// Atmospheric perspective: mix colours toward the haze colour
+/// by `amount`, first losing contrast (toward mid grey) and
+/// saturation in proportion to `amount * contrast_loss`, so a
+/// zero amount is a true no-op. Alpha is untouched.
+fn atmospheric_fog(frame: &mut Frame, amount: f64, fog: [f64; 3], contrast_loss: f64) {
+    let amount = amount.clamp(0.0, 1.0) as f32;
+    if amount <= 0.001 {
+        return;
+    }
+    let k = amount * contrast_loss.clamp(0.0, 1.0) as f32;
+    let fog = [fog[0] as f32, fog[1] as f32, fog[2] as f32];
+    for c in frame.px.chunks_exact_mut(4) {
+        if c[3] <= 0.0 {
+            continue;
+        }
+        let lum = luminance(c);
+        for i in 0..3 {
+            // Desaturate toward luminance, then pull contrast
+            // toward mid grey, then mix into the haze colour.
+            let mut v = c[i] + (lum - c[i]) * (k * 0.6);
+            v += (0.5 - v) * (k * 0.5);
+            c[i] = v + (fog[i] - v) * amount;
         }
     }
 }
