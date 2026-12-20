@@ -456,6 +456,51 @@ fn run_demo_v06(dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// Headless v0.7 verification: build the 2.5D signboard demo
+/// (generated artwork + van OBJ, Array3d poster row, camera
+/// orbit), render stills, export the MP4.
+/// Usage: kasane --demo-v07 <output-dir>
+fn run_demo_v07(dir: PathBuf) -> Result<(), String> {
+    let tools = kasane_media::find_tools().map_err(|e| e.to_string())?;
+    let (project, project_path) =
+        kasane_media::demo_v07::build_demo_v07(&dir, &tools).map_err(|e| e.to_string())?;
+    println!("demo project: {}", project_path.display());
+    let comp_id = project.active_comp.unwrap();
+    let mut provider = kasane_media::MediaProvider::new(Some(tools.clone()));
+    for (name, t) in [
+        ("v07-orbit-start.png", 0.0),
+        ("v07-poster-array.png", 105.0),
+        ("v07-orbit-end.png", 209.0),
+    ] {
+        let started = std::time::Instant::now();
+        let frame = kasane_render::render_frame(
+            &project, comp_id, t, &mut provider,
+            kasane_render::RenderOptions { scale: 1.0, motion_blur: None },
+        ).ok_or("render failed")?;
+        kasane_media::provider::save_png(&frame, &dir.join(name))
+            .map_err(|e| e.to_string())?;
+        println!("still {name} in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let settings = kasane_media::ExportSettings {
+        encoder: Some("libx264".into()),
+        preset: "veryfast".into(),
+        include_audio: false,
+        ..Default::default()
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    kasane_media::export::export_mp4_parallel(
+        &tools, &project, comp_id, &dir.join("demo-v07.mp4"), &settings, 0, &cancel,
+        &mut |done, total| {
+            if done % 30 == 0 || done == total {
+                println!("export {done}/{total}");
+            }
+        },
+    ).map_err(|e| e.to_string())?;
+    println!("exported demo-v07.mp4 in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
 /// Headless masterpiece: build 『かさねの街』 (75s showcase),
 /// render stills and export the full MP4 via the deliver path.
 /// Usage: kasane --masterpiece <output-dir> [--stills-only]
@@ -587,6 +632,16 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--demo-v07") {
+        let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-demo-v07"));
+        match run_demo_v07(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("demo-v07 failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--repro") {
         let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-repro"));
         let target = args.get(pos + 2).map(PathBuf::from).unwrap_or_default();
@@ -636,6 +691,9 @@ fn main() -> eframe::Result<()> {
             if args.iter().any(|a| a == "--open-demo-v06") {
                 app.open_demo_v06();
             }
+            if args.iter().any(|a| a == "--open-demo-v07") {
+                app.open_demo_v07();
+            }
             if let Some(pos) = args.iter().position(|a| a == "--open-project") {
                 if let Some(path) = args.get(pos + 1) {
                     app.open_project_path(PathBuf::from(path));
@@ -666,6 +724,17 @@ fn main() -> eframe::Result<()> {
                         if let Some(comp) = app.comp() {
                             if let Some(layer) = comp.layers.iter().find(|l| {
                                 matches!(l.kind, kasane_core::LayerKind::Model { .. })
+                            }) {
+                                app.selected_layer = Some(layer.id);
+                                app.expanded_layers.insert(layer.id);
+                            }
+                        }
+                    }
+                    "--select-array" => {
+                        if let Some(comp) = app.comp() {
+                            if let Some(layer) = comp.layers.iter().find(|l| {
+                                l.repeater.enabled
+                                    && l.repeater.mode == kasane_core::RepeaterMode::Array3d
                             }) {
                                 app.selected_layer = Some(layer.id);
                                 app.expanded_layers.insert(layer.id);
