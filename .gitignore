@@ -1,0 +1,12 @@
+/target
+*.kasane.tmp
+kasane-demo/
+demo-out/
+demo-v03-out/
+demo-v04-out/
+demo-v05-out/
+demo-v06-out/
+masterpiece-out/
+repro-out/
+*.autosave.kasane
+.kasane-proxy/
