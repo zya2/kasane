@@ -8,6 +8,7 @@ pub mod demo_v03;
 pub mod demo_v04;
 pub mod demo_v05;
 pub mod demo_v06;
+pub mod demo_v07;
 pub mod export;
 pub mod footage;
 pub mod provider;
