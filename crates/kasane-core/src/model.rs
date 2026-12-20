@@ -280,6 +280,105 @@ impl Default for ModelData {
     }
 }
 
+/// One material slot of an extruded logo (front / side / bevel).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExtrudeMaterial {
+    pub color: [f64; 4],
+    /// 0 = dielectric, 1 = metal (environment reflection tint).
+    pub metallic: f64,
+    /// 0 = mirror, 1 = matte.
+    pub roughness: f64,
+}
+
+impl Default for ExtrudeMaterial {
+    fn default() -> Self {
+        ExtrudeMaterial { color: [1.0, 0.85, 0.1, 1.0], metallic: 0.35, roughness: 0.32 }
+    }
+}
+
+/// True 3D extrusion of a flat layer (text / shape / image
+/// alpha): the alpha silhouette is meshed into front, bevel,
+/// side and back faces with separate PBR materials, lit and
+/// shadowed like a model layer, with environment (video)
+/// reflection. Not the 2D offset "Extrude" effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtrusionData {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Extrusion depth behind the front face (px, keyframable).
+    #[serde(default = "extrude_depth_default")]
+    pub depth: Property,
+    /// Bevel size (px, keyframable): front face shrinks by this
+    /// and steps out to the full silhouette.
+    #[serde(default = "extrude_bevel_default")]
+    pub bevel: Property,
+    /// Bevel steps (1 = single chamfer ring).
+    #[serde(default = "extrude_segments_default")]
+    pub bevel_segments: u32,
+    /// Mesh cell size in source px (smaller = finer contour).
+    #[serde(default = "extrude_detail_default")]
+    pub detail: f64,
+    /// Alpha threshold for the silhouette (0..1).
+    #[serde(default = "extrude_threshold_default")]
+    pub threshold: f64,
+    /// Front face uses the layer artwork as texture.
+    #[serde(default = "default_true")]
+    pub front_texture: bool,
+    #[serde(default)]
+    pub front: ExtrudeMaterial,
+    #[serde(default = "extrude_side_default")]
+    pub side: ExtrudeMaterial,
+    #[serde(default = "extrude_bevel_mat_default")]
+    pub bevel_material: ExtrudeMaterial,
+    /// Environment reflection source (video/layer/comp), shared
+    /// semantics with model layers.
+    #[serde(default)]
+    pub env_source: EnvSource,
+    #[serde(default)]
+    pub env_mode: EnvMode,
+    #[serde(default = "extrude_one_default")]
+    pub reflection: Property,
+    #[serde(default = "extrude_one_default")]
+    pub env_intensity: Property,
+    #[serde(default)]
+    pub env_rotation: Property,
+}
+
+fn extrude_depth_default() -> Property { Property::new(48.0) }
+fn extrude_bevel_default() -> Property { Property::new(6.0) }
+fn extrude_segments_default() -> u32 { 2 }
+fn extrude_detail_default() -> f64 { 3.0 }
+fn extrude_threshold_default() -> f64 { 0.5 }
+fn extrude_one_default() -> Property { Property::new(1.0) }
+fn extrude_side_default() -> ExtrudeMaterial {
+    ExtrudeMaterial { color: [0.72, 0.48, 0.04, 1.0], metallic: 0.55, roughness: 0.38 }
+}
+fn extrude_bevel_mat_default() -> ExtrudeMaterial {
+    ExtrudeMaterial { color: [1.0, 0.93, 0.45, 1.0], metallic: 0.7, roughness: 0.22 }
+}
+
+impl Default for ExtrusionData {
+    fn default() -> Self {
+        ExtrusionData {
+            enabled: false,
+            depth: extrude_depth_default(),
+            bevel: extrude_bevel_default(),
+            bevel_segments: extrude_segments_default(),
+            detail: extrude_detail_default(),
+            threshold: extrude_threshold_default(),
+            front_texture: true,
+            front: ExtrudeMaterial::default(),
+            side: extrude_side_default(),
+            bevel_material: extrude_bevel_mat_default(),
+            env_source: EnvSource::None,
+            env_mode: EnvMode::Equirect,
+            reflection: extrude_one_default(),
+            env_intensity: extrude_one_default(),
+            env_rotation: Property::new(0.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LayerKind {
     Image {
@@ -692,6 +791,24 @@ pub enum RepeaterMode {
     #[default]
     Grid,
     Radial,
+    /// 3D array: copies stepped by XYZ offset / rotation /
+    /// scale increments (poster rows receding in depth).
+    Array3d,
+}
+
+/// How a flat (plane) layer looks from behind when the camera
+/// orbits past it. Mirror is the historical behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackfaceMode {
+    /// Same artwork, mirrored (seen through the plane).
+    #[default]
+    Mirror,
+    /// Invisible from behind.
+    Hide,
+    /// Flat colour (card back).
+    Color,
+    /// Another image/video asset stretched to the plane.
+    Asset,
 }
 
 /// Tile/repeater: draw the layer in a grid (pattern backgrounds)
@@ -718,7 +835,28 @@ pub struct Repeater {
     pub scale_decay: f64,
     /// Opacity multiplier per step away from the centre cell.
     pub opacity_decay: f64,
+    /// Array3d: copy count (fractional part fades the last copy
+    /// in), per-step XYZ offset (layer-local px), per-step XYZ
+    /// rotation increment (deg) and per-step scale multiplier.
+    /// All keyframable Properties.
+    #[serde(default = "array_count_default")]
+    pub array_count: Property,
+    #[serde(default = "array_offset_default")]
+    pub array_offset: [Property; 3],
+    #[serde(default = "array_rotation_default")]
+    pub array_rotation: [Property; 3],
+    #[serde(default = "array_scale_default")]
+    pub array_scale: Property,
 }
+
+fn array_count_default() -> Property { Property::new(3.0) }
+fn array_offset_default() -> [Property; 3] {
+    [Property::new(0.0), Property::new(0.0), Property::new(160.0)]
+}
+fn array_rotation_default() -> [Property; 3] {
+    [Property::new(0.0), Property::new(0.0), Property::new(0.0)]
+}
+fn array_scale_default() -> Property { Property::new(1.0) }
 
 fn radial_count_default() -> u32 { 8 }
 fn radial_radius_default() -> f64 { 300.0 }
@@ -737,6 +875,10 @@ impl Default for Repeater {
             rotation_step: 0.0,
             scale_decay: 1.0,
             opacity_decay: 1.0,
+            array_count: array_count_default(),
+            array_offset: array_offset_default(),
+            array_rotation: array_rotation_default(),
+            array_scale: array_scale_default(),
         }
     }
 }
@@ -855,7 +997,21 @@ pub struct Layer {
     /// 3D material / shadow options.
     #[serde(default)]
     pub material: Material,
+    /// Plane back-face behaviour (camera orbiting behind).
+    #[serde(default)]
+    pub backface: BackfaceMode,
+    /// Back-face colour for BackfaceMode::Color (RGBA 0..1).
+    #[serde(default = "backface_color_default")]
+    pub backface_color: [f64; 4],
+    /// Back-face asset for BackfaceMode::Asset.
+    #[serde(default)]
+    pub backface_asset: Option<Id>,
+    /// True 3D extrusion (logo) settings; disabled by default.
+    #[serde(default)]
+    pub extrusion: ExtrusionData,
 }
+
+fn backface_color_default() -> [f64; 4] { [0.92, 0.90, 0.84, 1.0] }
 fn default_true() -> bool { true }
 
 impl Layer {
@@ -911,6 +1067,10 @@ impl Layer {
             shy: false,
             markers: Vec::new(),
             material: Material::default(),
+            backface: BackfaceMode::Mirror,
+            backface_color: backface_color_default(),
+            backface_asset: None,
+            extrusion: ExtrusionData::default(),
         }
     }
 
@@ -1244,6 +1404,12 @@ pub enum PropPath {
     ModelReflection,
     ModelEnvIntensity,
     ModelEnvRotation,
+    ArrayCount,
+    ArrayOffset(usize),
+    ArrayRotation(usize),
+    ArrayScale,
+    ExtrudeDepth,
+    ExtrudeBevel,
 }
 
 impl PropPath {
@@ -1271,6 +1437,12 @@ impl PropPath {
             PropPath::ModelReflection => "反射の強さ".into(),
             PropPath::ModelEnvIntensity => "環境ライト".into(),
             PropPath::ModelEnvRotation => "環境の回転".into(),
+            PropPath::ArrayCount => "配列 個数".into(),
+            PropPath::ArrayOffset(i) => format!("配列 オフセット {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::ArrayRotation(i) => format!("配列 回転増分 {}", AXIS.get(*i).copied().unwrap_or("?")),
+            PropPath::ArrayScale => "配列 スケール増分".into(),
+            PropPath::ExtrudeDepth => "押し出し 深度".into(),
+            PropPath::ExtrudeBevel => "押し出し ベベル".into(),
         }
     }
 }
@@ -1331,6 +1503,12 @@ impl Layer {
                 LayerKind::Model { data, .. } => Some(&data.env_rotation),
                 _ => None,
             },
+            PropPath::ArrayCount => Some(&self.repeater.array_count),
+            PropPath::ArrayOffset(i) => self.repeater.array_offset.get(i),
+            PropPath::ArrayRotation(i) => self.repeater.array_rotation.get(i),
+            PropPath::ArrayScale => Some(&self.repeater.array_scale),
+            PropPath::ExtrudeDepth => Some(&self.extrusion.depth),
+            PropPath::ExtrudeBevel => Some(&self.extrusion.bevel),
         }
     }
 
@@ -1389,6 +1567,12 @@ impl Layer {
                 LayerKind::Model { data, .. } => Some(&mut data.env_rotation),
                 _ => None,
             },
+            PropPath::ArrayCount => Some(&mut self.repeater.array_count),
+            PropPath::ArrayOffset(i) => self.repeater.array_offset.get_mut(i),
+            PropPath::ArrayRotation(i) => self.repeater.array_rotation.get_mut(i),
+            PropPath::ArrayScale => Some(&mut self.repeater.array_scale),
+            PropPath::ExtrudeDepth => Some(&mut self.extrusion.depth),
+            PropPath::ExtrudeBevel => Some(&mut self.extrusion.bevel),
         }
     }
 
@@ -1449,6 +1633,27 @@ impl Layer {
                     PropPath::ModelEnvIntensity,
                     PropPath::ModelEnvRotation,
                 ],
+            ));
+        }
+        if self.repeater.enabled && self.repeater.mode == RepeaterMode::Array3d {
+            groups.push((
+                "3D配列",
+                vec![
+                    PropPath::ArrayCount,
+                    PropPath::ArrayOffset(0),
+                    PropPath::ArrayOffset(1),
+                    PropPath::ArrayOffset(2),
+                    PropPath::ArrayRotation(0),
+                    PropPath::ArrayRotation(1),
+                    PropPath::ArrayRotation(2),
+                    PropPath::ArrayScale,
+                ],
+            ));
+        }
+        if self.extrusion.enabled {
+            groups.push((
+                "押し出しロゴ",
+                vec![PropPath::ExtrudeDepth, PropPath::ExtrudeBevel],
             ));
         }
         if self.camera.is_some() {
