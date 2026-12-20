@@ -547,7 +547,7 @@ impl App {
                 self.edit_layer(layer_id, |l| l.repeater.enabled = enabled);
             }
             ui.horizontal(|ui| {
-                for (mode, label) in [(RepeaterMode::Grid, "格子"), (RepeaterMode::Radial, "放射")] {
+                for (mode, label) in [(RepeaterMode::Grid, "格子"), (RepeaterMode::Radial, "放射"), (RepeaterMode::Array3d, "3D配列")] {
                     if ui.selectable_label(r.mode == mode, label).clicked() {
                         self.edit_layer(layer_id, |l| l.repeater.mode = mode);
                     }
@@ -569,6 +569,48 @@ impl App {
                     self.edit_layer(layer_id, |l| l.repeater.radial_start_deg = start);
                 }
             }
+            if r.mode == RepeaterMode::Array3d {
+                // 3D array: copies stepped in XYZ (poster rows in
+                // depth). Values are Properties: editing sets the
+                // value at the playhead (keyframe if animated);
+                // full keyframing is in the timeline 3D配列 group.
+                let t = self.playhead;
+                let mut count = r.array_count.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("個数");
+                    if ui.add(egui::DragValue::new(&mut count).range(0.0..=64.0).speed(0.05)).changed() {
+                        self.edit_layer(layer_id, |l| l.repeater.array_count.set_value_at(t, count));
+                    }
+                    ui.label(egui::RichText::new("小数でフェードイン").small().color(TEXT_DIM));
+                });
+                for (axis, label) in [(0usize, "オフセット X"), (1, "オフセット Y"), (2, "オフセット Z（奥行き）")] {
+                    let mut v = r.array_offset[axis].eval(t);
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::DragValue::new(&mut v).speed(2.0).suffix(" px")).changed() {
+                            self.edit_layer(layer_id, |l| l.repeater.array_offset[axis].set_value_at(t, v));
+                        }
+                    });
+                }
+                for (axis, label) in [(0usize, "回転増分 X"), (1, "回転増分 Y"), (2, "回転増分 Z")] {
+                    let mut v = r.array_rotation[axis].eval(t);
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::DragValue::new(&mut v).speed(0.5).suffix("°")).changed() {
+                            self.edit_layer(layer_id, |l| l.repeater.array_rotation[axis].set_value_at(t, v));
+                        }
+                    });
+                }
+                let mut sc = r.array_scale.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("スケール増分");
+                    if ui.add(egui::DragValue::new(&mut sc).range(0.05..=3.0).speed(0.01)).changed() {
+                        self.edit_layer(layer_id, |l| l.repeater.array_scale.set_value_at(t, sc));
+                    }
+                });
+                ui.label(egui::RichText::new("例: 個数3・オフセットZ 160pxでポスターが奥に3枚並びます。キーフレームはタイムラインの「3D配列」で").small().color(TEXT_DIM));
+            }
+            if r.mode != RepeaterMode::Array3d {
             let (mut cx, mut cy) = (r.count_x, r.count_y);
             ui.horizontal(|ui| {
                 ui.label("個数 X/Y");
@@ -618,6 +660,7 @@ impl App {
                 .changed()
             {
                 self.edit_layer(layer_id, |l| l.repeater.scale_decay = sd);
+            }
             }
             let mut od = r.opacity_decay;
             if ui
@@ -714,6 +757,224 @@ impl App {
                     self.edit_layer(layer_id, |l| l.material.receives_shadow = receives);
                 }
             });
+        });
+
+        // True extrusion (logo): alpha silhouette -> 3D mesh.
+        ui.collapsing("押し出しロゴ（本物3D）", |ui| {
+            let ex = &layer.extrusion;
+            let mut enabled = ex.enabled;
+            if ui.checkbox(&mut enabled, "有効（輪郭を3Dメッシュ化）").changed() {
+                self.edit_layer(layer_id, |l| {
+                    l.extrusion.enabled = enabled;
+                    if enabled {
+                        l.is_3d = true;
+                    }
+                });
+            }
+            if ex.enabled {
+                let t = self.playhead;
+                let mut depth = ex.depth.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("深度");
+                    if ui.add(egui::DragValue::new(&mut depth).range(0.0..=600.0).speed(1.0).suffix(" px")).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.depth.set_value_at(t, depth));
+                    }
+                });
+                let mut bevel = ex.bevel.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("ベベル量");
+                    if ui.add(egui::DragValue::new(&mut bevel).range(0.0..=80.0).speed(0.5).suffix(" px")).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.bevel.set_value_at(t, bevel));
+                    }
+                });
+                let mut segments = ex.bevel_segments;
+                ui.horizontal(|ui| {
+                    ui.label("ベベル分割");
+                    if ui.add(egui::DragValue::new(&mut segments).range(1..=8)).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.bevel_segments = segments);
+                    }
+                });
+                let mut detail = ex.detail;
+                ui.horizontal(|ui| {
+                    ui.label("輪郭の細かさ（セルpx）");
+                    if ui.add(egui::DragValue::new(&mut detail).range(1.0..=16.0).speed(0.25)).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.detail = detail);
+                    }
+                });
+                let mut threshold = ex.threshold;
+                ui.horizontal(|ui| {
+                    ui.label("アルファしきい値");
+                    if ui.add(egui::DragValue::new(&mut threshold).range(0.01..=0.99).speed(0.01)).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.threshold = threshold);
+                    }
+                });
+                let mut front_texture = ex.front_texture;
+                if ui.checkbox(&mut front_texture, "前面に素材テクスチャ").changed() {
+                    self.edit_layer(layer_id, |l| l.extrusion.front_texture = front_texture);
+                }
+                for (slot, label) in [(0usize, "前面"), (1, "側面"), (2, "ベベル")] {
+                    let mat = match slot {
+                        0 => ex.front,
+                        1 => ex.side,
+                        _ => ex.bevel_material,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        let mut c = [mat.color[0] as f32, mat.color[1] as f32, mat.color[2] as f32];
+                        if ui.color_edit_button_rgb(&mut c).changed() {
+                            self.edit_layer(layer_id, |l| {
+                                let m = match slot {
+                                    0 => &mut l.extrusion.front,
+                                    1 => &mut l.extrusion.side,
+                                    _ => &mut l.extrusion.bevel_material,
+                                };
+                                m.color = [c[0] as f64, c[1] as f64, c[2] as f64, 1.0];
+                            });
+                        }
+                        let mut metallic = mat.metallic;
+                        if ui.add(egui::DragValue::new(&mut metallic).range(0.0..=1.0).speed(0.01).prefix("金属 ")).changed() {
+                            self.edit_layer(layer_id, |l| {
+                                let m = match slot {
+                                    0 => &mut l.extrusion.front,
+                                    1 => &mut l.extrusion.side,
+                                    _ => &mut l.extrusion.bevel_material,
+                                };
+                                m.metallic = metallic;
+                            });
+                        }
+                        let mut roughness = mat.roughness;
+                        if ui.add(egui::DragValue::new(&mut roughness).range(0.02..=1.0).speed(0.01).prefix("粗さ ")).changed() {
+                            self.edit_layer(layer_id, |l| {
+                                let m = match slot {
+                                    0 => &mut l.extrusion.front,
+                                    1 => &mut l.extrusion.side,
+                                    _ => &mut l.extrusion.bevel_material,
+                                };
+                                m.roughness = roughness;
+                            });
+                        }
+                    });
+                }
+                // Environment reflection source (video reflects).
+                let current = match ex.env_source {
+                    EnvSource::None => "なし（スタジオ環境）".to_string(),
+                    EnvSource::Asset(id) => self.editor.project.asset(id)
+                        .map(|a| format!("素材: {}", a.name))
+                        .unwrap_or_else(|| "素材: （不明）".into()),
+                    EnvSource::Layer(id) => self.comp().and_then(|c| c.layer(id).map(|l| format!("レイヤー: {}", l.name)))
+                        .unwrap_or_else(|| "レイヤー: （不明）".into()),
+                    EnvSource::Comp(id) => self.editor.project.comp(id)
+                        .map(|c| format!("コンポ: {}", c.name))
+                        .unwrap_or_else(|| "コンポ: （不明）".into()),
+                };
+                let mut chosen: Option<EnvSource> = None;
+                ui.label("環境反射（光・動画の映り込み）");
+                egui::ComboBox::from_id_salt("extrude-env-source")
+                    .selected_text(current)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(ex.env_source == EnvSource::None, "なし（スタジオ環境）").clicked() {
+                            chosen = Some(EnvSource::None);
+                        }
+                        for asset in &self.editor.project.assets {
+                            if matches!(asset.kind, AssetKind::Audio | AssetKind::Model) {
+                                continue;
+                            }
+                            if ui.selectable_label(ex.env_source == EnvSource::Asset(asset.id), format!("素材: {}", asset.name)).clicked() {
+                                chosen = Some(EnvSource::Asset(asset.id));
+                            }
+                        }
+                        if let Some(comp) = self.comp() {
+                            for other in &comp.layers {
+                                if other.id == layer_id || !other.kind.is_visual() {
+                                    continue;
+                                }
+                                if ui.selectable_label(ex.env_source == EnvSource::Layer(other.id), format!("レイヤー: {}", other.name)).clicked() {
+                                    chosen = Some(EnvSource::Layer(other.id));
+                                }
+                            }
+                        }
+                        for comp in &self.editor.project.compositions {
+                            if comp.id == self.comp_id {
+                                continue;
+                            }
+                            if ui.selectable_label(ex.env_source == EnvSource::Comp(comp.id), format!("コンポ: {}", comp.name)).clicked() {
+                                chosen = Some(EnvSource::Comp(comp.id));
+                            }
+                        }
+                    });
+                if let Some(src) = chosen {
+                    self.edit_layer(layer_id, |l| l.extrusion.env_source = src);
+                }
+                let mut reflection = ex.reflection.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("反射の強さ");
+                    if ui.add(egui::DragValue::new(&mut reflection).range(0.0..=3.0).speed(0.01)).changed() {
+                        self.edit_layer(layer_id, |l| l.extrusion.reflection.set_value_at(t, reflection));
+                    }
+                });
+                ui.label(egui::RichText::new("深度・ベベルはタイムライン「押し出しロゴ」でキーフレーム可。影はマテリアル欄で").small().color(TEXT_DIM));
+            }
+        });
+
+        // Back face (plane layers seen from behind on orbit).
+        ui.collapsing("裏面（カメラ回り込み時）", |ui| {
+            for (mode, label) in [
+                (BackfaceMode::Mirror, "鏡像"),
+                (BackfaceMode::Hide, "非表示"),
+                (BackfaceMode::Color, "単色"),
+                (BackfaceMode::Asset, "別素材"),
+            ] {
+                if ui.selectable_label(layer.backface == mode, label).clicked() {
+                    self.edit_layer(layer_id, |l| l.backface = mode);
+                }
+            }
+            if layer.backface == BackfaceMode::Color {
+                let mut c = [
+                    layer.backface_color[0] as f32,
+                    layer.backface_color[1] as f32,
+                    layer.backface_color[2] as f32,
+                ];
+                ui.horizontal(|ui| {
+                    ui.label("裏面色");
+                    if ui.color_edit_button_rgb(&mut c).changed() {
+                        self.edit_layer(layer_id, |l| {
+                            l.backface_color = [c[0] as f64, c[1] as f64, c[2] as f64, 1.0];
+                        });
+                    }
+                });
+            }
+            if layer.backface == BackfaceMode::Asset {
+                let current = layer
+                    .backface_asset
+                    .and_then(|id| self.editor.project.asset(id))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "（未選択）".into());
+                let mut chosen: Option<Option<Id>> = None;
+                egui::ComboBox::from_id_salt("backface-asset")
+                    .selected_text(current)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(layer.backface_asset.is_none(), "（未選択）").clicked() {
+                            chosen = Some(None);
+                        }
+                        for asset in &self.editor.project.assets {
+                            if matches!(asset.kind, AssetKind::Audio | AssetKind::Model) {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(layer.backface_asset == Some(asset.id), &asset.name)
+                                .clicked()
+                            {
+                                chosen = Some(Some(asset.id));
+                            }
+                        }
+                    });
+                if let Some(id) = chosen {
+                    self.edit_layer(layer_id, |l| l.backface_asset = id);
+                }
+            }
+            ui.label(egui::RichText::new("3D平面を裏から見たときの見え方です").small().color(TEXT_DIM));
         });
 
         // Layer markers.
