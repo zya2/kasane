@@ -7,6 +7,7 @@
 //! where a wgpu backend will plug in without touching the model.
 
 pub mod effects;
+pub mod extrude;
 pub mod frame;
 pub mod model_render;
 pub mod renderer;
