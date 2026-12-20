@@ -1446,6 +1446,15 @@ pub fn tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool) -> egui::Respo
             painter.circle_stroke(egui::pos2(c.x + 4.0, c.y - 7.0), 2.5, stroke);
             painter.line_segment([egui::pos2(c.x - 6.0, c.y + 7.0), egui::pos2(c.x + 2.0, c.y + 7.0)], egui::Stroke::new(1.0_f32, col));
         }
+        Tool::RotoBrush => {
+            // Brush: handle + bristle blob.
+            painter.line_segment([egui::pos2(c.x + 7.0, c.y - 8.0), egui::pos2(c.x - 1.0, c.y + 1.0)], egui::Stroke::new(2.2_f32, col));
+            painter.add(egui::Shape::convex_polygon(
+                vec![egui::pos2(c.x - 1.0, c.y + 1.0), egui::pos2(c.x - 7.0, c.y + 8.0), egui::pos2(c.x + 3.0, c.y + 6.0)],
+                col,
+                egui::Stroke::NONE,
+            ));
+        }
         Tool::Text => {
             painter.text(c, egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(17.0), col);
         }
