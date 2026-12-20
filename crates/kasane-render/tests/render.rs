@@ -160,6 +160,9 @@ fn mask_rect_and_subtract() {
         },
         feather: 0.0,
         enabled: true,
+        expansion: 0.0,
+        keyframes: Vec::new(),
+        vertex_feathers: Vec::new(),
     });
     let f = render(&project, comp_id, 0.0);
     // Left half of the solid (comp x 60..160) visible, right half cut.
