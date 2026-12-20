@@ -11,3 +11,6 @@ repro-out/
 *.autosave.kasane
 .kasane-proxy/
 demo-v07-out/
+demo-v08-out/
+demo-v09-out/
+demo-v10-out/
