@@ -1129,7 +1129,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
     set_scale(b.layer_mut(id), 34.0);
     b.layer_mut(id).masks.push(Mask {
         id: { mask_seq += 1; mask_seq }, name: "小窓".into(), mode: MaskMode::Add,
-        shape: MaskShape::Rect { x: 240.0, y: 90.0, w: 800.0, h: 540.0 }, feather: 0.0, enabled: true,
+        shape: MaskShape::Rect { x: 240.0, y: 90.0, w: 800.0, h: 540.0 }, feather: 0.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
     });
     let id = b.text("S13 タイポ", td("走れ！", 170.0, C_RED), (330.0, 130.0, -80.0), 7.07, 7.74);
     b.layer_mut(id).is_3d = true;
@@ -1192,7 +1192,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         l.transform.scale[1] = l.transform.scale[0].clone();
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "小窓".into(), mode: MaskMode::Add,
-            shape: MaskShape::Rect { x: 30.0, y: 20.0, w: 380.0, h: 640.0 }, feather: 0.0, enabled: true,
+            shape: MaskShape::Rect { x: 30.0, y: 20.0, w: 380.0, h: 640.0 }, feather: 0.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
     }
     b.fx(id, EffectKind::ColorAdjust, &[0.05, 0.15, 0.7, 0.0]);
@@ -1425,7 +1425,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         l.transform.position = [Property::new(388.0), Property::new(258.0), Property::new(0.0)];
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "画面".into(), mode: MaskMode::Add,
-            shape: MaskShape::Rect { x: 8.0, y: 8.0, w: 240.0, h: 240.0 }, feather: 0.0, enabled: true,
+            shape: MaskShape::Rect { x: 8.0, y: 8.0, w: 240.0, h: 240.0 }, feather: 0.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
     }
     b.fx(id, EffectKind::Pixelate, &[10.0]);
@@ -1454,7 +1454,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         set_pos_anim(l, 0, &[(19.25, 700.0), (19.89, 580.0)]);
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "前半分".into(), mode: MaskMode::Add,
-            shape: MaskShape::Rect { x: 620.0, y: 0.0, w: 700.0, h: 420.0 }, feather: 0.0, enabled: true,
+            shape: MaskShape::Rect { x: 620.0, y: 0.0, w: 700.0, h: 420.0 }, feather: 0.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
     }
 
@@ -1493,7 +1493,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         // Reveal by animated mask width (trim-path substitute).
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "描画".into(), mode: MaskMode::Add,
-            shape: MaskShape::Rect { x: 0.0, y: 0.0, w: 900.0, h: 500.0 }, feather: 30.0, enabled: true,
+            shape: MaskShape::Rect { x: 0.0, y: 0.0, w: 900.0, h: 500.0 }, feather: 30.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
         set_pos_anim(l, 0, &[(20.52, 180.0), (21.19, 640.0)]);
     }
@@ -1559,7 +1559,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         set_pos_anim(l, 0, &[(22.46, 560.0), (23.19, 720.0)]);
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "スコープ".into(), mode: MaskMode::Add,
-            shape: MaskShape::Ellipse { x: 330.0, y: 40.0, w: 620.0, h: 640.0 }, feather: 12.0, enabled: true,
+            shape: MaskShape::Ellipse { x: 330.0, y: 40.0, w: 620.0, h: 640.0 }, feather: 12.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
     }
     b.fx(id, EffectKind::Vignette, &[0.8, 0.62]);
@@ -1618,7 +1618,7 @@ pub fn build_repro(dir: &Path, target_video: &Path) -> Result<(Project, PathBuf)
         set_scale(l, 118.0);
         l.masks.push(Mask {
             id: { mask_seq += 1; mask_seq }, name: "ポスター枠".into(), mode: MaskMode::Add,
-            shape: MaskShape::Rect { x: 60.0, y: 30.0, w: 400.0, h: 460.0 }, feather: 0.0, enabled: true,
+            shape: MaskShape::Rect { x: 60.0, y: 30.0, w: 400.0, h: 460.0 }, feather: 0.0, expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(), enabled: true,
         });
     }
     b.fx(id, EffectKind::Posterize, &[5.0]);
