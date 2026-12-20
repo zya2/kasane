@@ -353,7 +353,14 @@ fn spawn_ffmpeg(
             // Single-pass loudnorm to -14 LUFS / -1.5 dBTP /
             // LRA 11 (YouTube target, same as Kirihari);
             // loudnorm upsamples to 192kHz internally.
-            cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000"]);
+            // aformat pins the channel layout: FFmpeg 4.4's
+            // loudnorm emits an unknown layout and the following
+            // aresample fails to negotiate ("Cannot select
+            // channel layout"); newer FFmpeg accepts it too.
+            cmd.args([
+                "-af",
+                "loudnorm=I=-14:TP=-1.5:LRA=11,aformat=channel_layouts=stereo,aresample=48000",
+            ]);
         }
         match settings.format {
             ExportFormat::AlphaMov => {
