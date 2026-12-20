@@ -1,0 +1,22 @@
+[package]
+name = "kasane-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kasane（かさね）GUI application (egui/eframe)"
+
+[[bin]]
+name = "kasane"
+path = "src/main.rs"
+
+[dependencies]
+kasane-core = { path = "../kasane-core" }
+kasane-render = { path = "../kasane-render" }
+kasane-media = { path = "../kasane-media" }
+eframe = "0.29"
+rfd = "0.14"
+cpal = "0.15"
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
