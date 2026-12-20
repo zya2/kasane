@@ -451,7 +451,7 @@ impl App {
         let unit = match path {
             PropPath::Opacity | PropPath::Volume | PropPath::Scale(_) | PropPath::TrimStart
             | PropPath::TrimEnd | PropPath::TrimOffset => "%",
-            PropPath::Rotation(_) | PropPath::ModelEnvRotation => "°",
+            PropPath::Rotation(_) | PropPath::ModelEnvRotation | PropPath::ArrayRotation(_) => "°",
             PropPath::CameraFocal => "mm",
             _ => "",
         };
