@@ -62,6 +62,7 @@ pub enum Tool {
     Zoom,
     Camera,
     Pen,
+    RotoBrush,
     Text,
     Shape,
 }
@@ -73,6 +74,7 @@ impl Tool {
             Tool::Zoom => "ズームツール (Z)",
             Tool::Camera => "カメラツール (C)",
             Tool::Pen => "ペンツール (G): 選択レイヤーにマスク追加",
+            Tool::RotoBrush => "ロトブラシツール (B): ドラッグでアルファマットを塗る",
             Tool::Text => "文字ツール (T): クリックでテキスト追加",
             Tool::Shape => "シェイプツール (Q): クリックでシェイプ追加",
         }
@@ -352,6 +354,15 @@ pub struct App {
     pub proxy_rx: mpsc::Receiver<(Id, Result<PathBuf, String>)>,
     pub proxy_busy: HashSet<Id>,
     pub control_drag: Option<ControlTarget>,
+    // --- v0.8: roto brush / onion skin ---
+    pub onion_skin: bool,
+    pub onion_range: i64,
+    pub roto_brush_radius: f64,
+    pub roto_brush_erase: bool,
+    pub roto_painting: Option<Vec<[f64; 2]>>,
+    // --- v0.9: cloth simulation ---
+    pub cloth_pin_mode: bool,
+    pub show_cloth_wire: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -362,6 +373,7 @@ pub enum DragMode {
     CameraPan,
     ViewPan,
     ControlPoint,
+    RotoPaint,
 }
 
 fn load_workspace() -> WorkspaceState {
@@ -529,6 +541,13 @@ impl App {
             proxy_rx,
             proxy_busy: HashSet::new(),
             control_drag: None,
+            onion_skin: false,
+            onion_range: 4,
+            roto_brush_radius: 40.0,
+            roto_brush_erase: false,
+            roto_painting: None,
+            cloth_pin_mode: false,
+            show_cloth_wire: false,
         }
     }
 
@@ -1019,6 +1038,100 @@ impl App {
                 self.unsaved = false;
                 self.last_autosave = Instant::now();
                 self.status = "v0.7デモを開きました（2.5D看板群＋Array3dポスター配列。再生でカメラが回り込みます）".into();
+            }
+            Err(e) => self.status = format!("デモ生成に失敗: {e}"),
+        }
+    }
+
+    pub fn open_demo_v08(&mut self) {
+        let dir = std::env::temp_dir().join("kasane-demo-v08");
+        let tools = match self.tools.clone() {
+            Some(t) => t,
+            None => {
+                self.status = "v0.8デモ生成にはFFmpegが必要です".into();
+                return;
+            }
+        };
+        match kasane_media::demo_v08::build_demo_v08(&dir, &tools) {
+            Ok((project, path)) => {
+                self.comp_id = project.active_comp.or_else(|| project.compositions.first().map(|c| c.id)).unwrap_or(0);
+                self.editor = Editor::new(project);
+                self.project_path = Some(path);
+                self.playhead = 95.0;
+                self.selected_layer = self.editor.project.comp(self.comp_id)
+                    .and_then(|c| c.layers.iter().find(|l| l.name.starts_with("女性プレート")).map(|l| l.id));
+                self.onion_skin = true;
+                self.provider.clear_caches();
+                self.waveform_cache.clear();
+                self.reset_footage_state();
+                self.preview_scale = 0.5;
+                self.mark_dirty();
+                self.unsaved = false;
+                self.last_autosave = Instant::now();
+                self.status = "v0.8デモを開きました（プレート合成＋ロト＋オプティカルフロー・スローモーション）".into();
+            }
+            Err(e) => self.status = format!("デモ生成に失敗: {e}"),
+        }
+    }
+
+
+    pub fn open_demo_v09(&mut self) {
+        let dir = std::env::temp_dir().join("kasane-demo-v09");
+        let tools = match self.tools.clone() {
+            Some(t) => t,
+            None => {
+                self.status = "v0.9デモ生成にはFFmpegが必要です".into();
+                return;
+            }
+        };
+        match kasane_media::demo_v09::build_demo_v09(&dir, &tools) {
+            Ok((project, path)) => {
+                self.comp_id = project.active_comp.or_else(|| project.compositions.first().map(|c| c.id)).unwrap_or(0);
+                self.editor = Editor::new(project);
+                self.project_path = Some(path);
+                self.playhead = 42.0;
+                self.selected_layer = self.editor.project.comp(self.comp_id)
+                    .and_then(|c| c.layers.iter().find(|l| l.name.starts_with("女性プレート")).map(|l| l.id));
+                self.show_cloth_wire = true;
+                self.provider.clear_caches();
+                self.waveform_cache.clear();
+                self.reset_footage_state();
+                self.preview_scale = 0.5;
+                self.mark_dirty();
+                self.unsaved = false;
+                self.last_autosave = Instant::now();
+                self.status = "v0.9デモを開きました（布シミュレーション。フレーム50でピン解除、風に飛ばされます）".into();
+            }
+            Err(e) => self.status = format!("デモ生成に失敗: {e}"),
+        }
+    }
+
+    pub fn open_demo_v10(&mut self) {
+        let dir = std::env::temp_dir().join("kasane-demo-v10");
+        let tools = match self.tools.clone() {
+            Some(t) => t,
+            None => {
+                self.status = "v0.10デモ生成にはFFmpegが必要です".into();
+                return;
+            }
+        };
+        match kasane_media::demo_v10::build_demo_v10(&dir, &tools) {
+            Ok((project, path)) => {
+                self.comp_id = project.active_comp.or_else(|| project.compositions.first().map(|c| c.id)).unwrap_or(0);
+                self.editor = Editor::new(project);
+                self.project_path = Some(path);
+                self.playhead = 42.0;
+                self.selected_layer = self.editor.project.comp(self.comp_id)
+                    .and_then(|c| c.layers.iter().find(|l| l.name.starts_with("女性プレート")).map(|l| l.id));
+                self.show_cloth_wire = true;
+                self.provider.clear_caches();
+                self.waveform_cache.clear();
+                self.reset_footage_state();
+                self.preview_scale = 0.5;
+                self.mark_dirty();
+                self.unsaved = false;
+                self.last_autosave = Instant::now();
+                self.status = "v0.10デモを開きました（布の制限修正。自己衝突・配列位相・距離霞み）".into();
             }
             Err(e) => self.status = format!("デモ生成に失敗: {e}"),
         }
