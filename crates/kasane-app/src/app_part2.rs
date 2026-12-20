@@ -265,6 +265,7 @@ impl App {
                     if ui.button("素材を読み込む…").clicked() { self.import_assets(); ui.close_menu(); }
                     if ui.button("素材を収集…").clicked() { self.collect_assets(); ui.close_menu(); }
                     if ui.button("デモを開く").clicked() { self.request_action(PendingAction::Demo); ui.close_menu(); }
+                    if ui.button("v0.7デモを開く（2.5D看板群）").clicked() { self.request_action(PendingAction::DemoV07); ui.close_menu(); }
                     ui.separator();
                     ui.menu_button("自動保存", |ui| {
                         for (min, label) in [(0u32, "無効"), (1, "1分ごと"), (5, "5分ごと"), (10, "10分ごと"), (30, "30分ごと")] {
