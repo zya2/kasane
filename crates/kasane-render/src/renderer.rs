@@ -774,6 +774,13 @@ fn draw_layer(
             );
             continue;
         }
+        if layer.extrusion.enabled && layer.is_3d {
+            draw_extruded_layer(
+                project, comp, layer, sample_t, camera, provider, options, depth,
+                opacity, out, depth_buf,
+            );
+            continue;
+        }
         let Some(src_arc) = layer_source(project, comp, layer, sample_t, provider, options, depth)
         else {
             continue;
@@ -809,29 +816,119 @@ fn draw_layer(
             // to an integer, so cache by (source, rounded radius).
             src_owned = dof_blurred(&src_owned, dof_radius);
         }
-        let src: &Frame = &src_owned;
         let world = comp.world_matrix(layer.id, sample_t);
+        // Back face: when the camera orbits behind a 3D plane,
+        // the artwork shows mirrored unless the layer chooses
+        // hide / flat colour / another asset. Facing is judged
+        // per layer (array copies share the layer orientation
+        // plus their rotation increment, judged in the loop).
+        let back_src_owned: Option<Arc<Frame>> = if layer.is_3d
+            && layer.backface != BackfaceMode::Mirror
+            && layer.backface != BackfaceMode::Hide
+        {
+            match layer.backface {
+                BackfaceMode::Color => {
+                    // Card back in flat colour, keeping the
+                    // source alpha silhouette (cutouts stay cut).
+                    let mut f = Frame::filled(
+                        src_owned.width,
+                        src_owned.height,
+                        layer.backface_color,
+                    );
+                    for (dst, src_px) in f
+                        .px
+                        .chunks_exact_mut(4)
+                        .zip(src_owned.px.chunks_exact(4))
+                    {
+                        dst[3] = layer.backface_color[3] as f32 * src_px[3];
+                    }
+                    Some(Arc::new(f))
+                }
+                BackfaceMode::Asset => layer
+                    .backface_asset
+                    .and_then(|id| project.asset(id).cloned())
+                    .and_then(|asset| provider.asset_frame(project, comp, &asset, sample_t))
+                    .map(|f| {
+                        let mut f = if f.width == src_owned.width
+                            && f.height == src_owned.height
+                        {
+                            (*f).clone()
+                        } else {
+                            f.scaled(src_owned.width, src_owned.height)
+                        };
+                        for (dst, src_px) in f
+                            .px
+                            .chunks_exact_mut(4)
+                            .zip(src_owned.px.chunks_exact(4))
+                        {
+                            dst[3] *= src_px[3];
+                        }
+                        Arc::new(f)
+                    }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let src: &Frame = &src_owned;
 
-        // Repeater cells (single cell when disabled).
-        let cells = repeater_cells(layer);
+        // Repeater cells (single cell when disabled), drawn
+        // far-to-near for 3D layers so translucent copies stack
+        // correctly (opaque copies also share the depth buffer).
+        let mut cells = repeater_cells(layer, sample_t);
+        if layer.is_3d && cells.len() > 1 {
+            let centre = Vec3::new(src.width as f64 / 2.0, src.height as f64 / 2.0, 0.0);
+            cells.sort_by(|a, b| {
+                let za = camera
+                    .to_camera(world.mul(Mat4::translation(a.offset)).transform_point(centre))
+                    .z;
+                let zb = camera
+                    .to_camera(world.mul(Mat4::translation(b.offset)).transform_point(centre))
+                    .z;
+                zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
         let anchor = layer.transform.anchor_at(sample_t);
-        for (offset, rot_deg, cell_scale, cell_opacity) in cells {
+        for cell in cells {
             // Rotate/scale each copy around the layer anchor, then
             // offset it: copy centre lands at position + offset.
             let m = world
                 .mul(Mat4::translation(Vec3::new(-pad, -pad, 0.0)))
-                .mul(Mat4::translation(offset))
+                .mul(Mat4::translation(cell.offset))
                 .mul(Mat4::translation(anchor))
-                .mul(Mat4::rotation_z(rot_deg))
-                .mul(Mat4::scaling(Vec3::new(cell_scale, cell_scale, 1.0)))
+                .mul(Mat4::rotation_z(cell.rotation[2]))
+                .mul(Mat4::rotation_y(cell.rotation[1]))
+                .mul(Mat4::rotation_x(cell.rotation[0]))
+                .mul(Mat4::scaling(Vec3::new(cell.scale, cell.scale, 1.0)))
                 .mul(Mat4::translation(anchor.scale(-1.0)));
+            // Facing: plane normal (-basis_z) vs view direction.
+            let cell_src: &Frame = if layer.is_3d && layer.backface != BackfaceMode::Mirror {
+                let normal = m.basis_z().normalize().scale(-1.0);
+                let centre_w = m.transform_point(Vec3::new(
+                    src.width as f64 / 2.0,
+                    src.height as f64 / 2.0,
+                    0.0,
+                ));
+                let view = camera.position.sub(centre_w);
+                let facing_front = normal.length() < 0.5 || normal.dot(view) >= 0.0;
+                if facing_front {
+                    src
+                } else {
+                    match layer.backface {
+                        BackfaceMode::Hide => continue,
+                        _ => back_src_owned.as_deref().unwrap_or(src),
+                    }
+                }
+            } else {
+                src
+            };
             warp_layer(
-                src,
+                cell_src,
                 m,
                 camera,
                 comp,
                 options.scale,
-                opacity * cell_opacity,
+                opacity * cell.opacity,
                 layer.blend,
                 light as f32,
                 out,
@@ -942,6 +1039,76 @@ fn draw_model_layer(
     let Some(scene) = provider.model_scene(&asset) else {
         return;
     };
+    let data = (**data).clone();
+    draw_mesh_layer(
+        project, comp, layer, t, camera, provider, options, depth, opacity, out,
+        depth_buf, &scene, &data, true,
+    );
+}
+
+/// Extruded logo: mesh the layer's own artwork alpha and draw
+/// it through the model pipeline (lights, shadows, env/video
+/// reflection, shared depth buffer, array copies).
+#[allow(clippy::too_many_arguments)]
+fn draw_extruded_layer(
+    project: &Project,
+    comp: &Composition,
+    layer: &Layer,
+    t: f64,
+    camera: &CameraBasis,
+    provider: &mut dyn SourceProvider,
+    options: RenderOptions,
+    depth: u32,
+    opacity: f64,
+    out: &mut Frame,
+    depth_buf: &mut [f32],
+) {
+    let Some(src) = layer_source(project, comp, layer, t, provider, options, depth) else {
+        return;
+    };
+    // Masks/effects shape the silhouette before meshing.
+    let needs_mutation = layer.masks.iter().any(|m| m.enabled)
+        || layer.effects.iter().any(|e| !effects::is_neutral(e, t));
+    let (src, _pad) = if needs_mutation {
+        mutated_source(&src, layer, t)
+    } else {
+        (src, 0.0)
+    };
+    let scene = crate::extrude::extrusion_scene(&src, &layer.extrusion, t);
+    let mut data = ModelData::default();
+    data.normalize = false;
+    data.unit_scale = 1.0;
+    data.anim_clip = -1;
+    data.metallic = Property::new(-1.0);
+    data.roughness = Property::new(-1.0);
+    data.reflection = layer.extrusion.reflection.clone();
+    data.env_intensity = layer.extrusion.env_intensity.clone();
+    data.env_source = layer.extrusion.env_source;
+    data.env_mode = layer.extrusion.env_mode;
+    data.env_rotation = layer.extrusion.env_rotation.clone();
+    draw_mesh_layer(
+        project, comp, layer, t, camera, provider, options, depth, opacity, out,
+        depth_buf, &scene, &data, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh_layer(
+    project: &Project,
+    comp: &Composition,
+    layer: &Layer,
+    t: f64,
+    camera: &CameraBasis,
+    provider: &mut dyn SourceProvider,
+    options: RenderOptions,
+    depth: u32,
+    opacity: f64,
+    out: &mut Frame,
+    depth_buf: &mut [f32],
+    scene: &ModelScene,
+    data: &ModelData,
+    apply_masks_effects: bool,
+) {
     // Lights (point lights; colour applied for models).
     let lights: Vec<ModelLight> = comp
         .layers
@@ -992,12 +1159,27 @@ fn draw_model_layer(
     let world = comp.world_matrix(layer.id, t);
     let anchor = layer.transform.anchor_at(t);
     let dof = dof_radius(comp, layer, camera, t);
-    for (offset, rot_deg, cell_scale, cell_opacity) in repeater_cells(layer) {
+    let mut model_cells = repeater_cells(layer, t);
+    if model_cells.len() > 1 {
+        model_cells.sort_by(|a, b| {
+            let za = camera
+                .to_camera(world.mul(Mat4::translation(a.offset)).origin())
+                .z;
+            let zb = camera
+                .to_camera(world.mul(Mat4::translation(b.offset)).origin())
+                .z;
+            zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    for cell in model_cells {
+        let cell_opacity = cell.opacity;
         let m = world
-            .mul(Mat4::translation(offset))
+            .mul(Mat4::translation(cell.offset))
             .mul(Mat4::translation(anchor))
-            .mul(Mat4::rotation_z(rot_deg))
-            .mul(Mat4::scaling(Vec3::new(cell_scale, cell_scale, cell_scale)))
+            .mul(Mat4::rotation_z(cell.rotation[2]))
+            .mul(Mat4::rotation_y(cell.rotation[1]))
+            .mul(Mat4::rotation_x(cell.rotation[0]))
+            .mul(Mat4::scaling(Vec3::new(cell.scale, cell.scale, cell.scale)))
             .mul(Mat4::translation(anchor.scale(-1.0)));
         let silhouette = MODEL_SILHOUETTE.with(|f| f.get());
         let shade = ModelShade {
@@ -1026,12 +1208,16 @@ fn draw_model_layer(
         );
         // Masks (authored around the model centre) and effects
         // apply to the rendered buffer; depth stays the model's.
-        if layer.masks.iter().any(|mk| mk.enabled) {
-            apply_masks(&mut buf, layer, out.width as f64 / 2.0);
-        }
-        for effect in &layer.effects {
-            if !effects::is_neutral(effect, t) {
-                effects::apply_effect(&mut buf, effect, t);
+        // Extruded layers already applied them to the source
+        // before meshing, so they skip this pass.
+        if apply_masks_effects {
+            if layer.masks.iter().any(|mk| mk.enabled) {
+                apply_masks(&mut buf, layer, out.width as f64 / 2.0);
+            }
+            for effect in &layer.effects {
+                if !effects::is_neutral(effect, t) {
+                    effects::apply_effect(&mut buf, effect, t);
+                }
             }
         }
         if dof > 0.5 {
@@ -1263,45 +1449,116 @@ fn dof_radius(comp: &Composition, layer: &Layer, camera: &CameraBasis, t: f64) -
     (strength * (dist - focus).abs() / focus * 48.0).clamp(0.0, 64.0)
 }
 
-fn repeater_cells(layer: &Layer) -> Vec<(Vec3, f64, f64, f64)> {
+/// One repeater copy: layer-local offset, XYZ rotation
+/// increment already accumulated (deg), scale and opacity.
+struct RepeaterCell {
+    offset: Vec3,
+    rotation: [f64; 3],
+    scale: f64,
+    opacity: f64,
+}
+
+fn repeater_cells(layer: &Layer, t: f64) -> Vec<RepeaterCell> {
     let r = &layer.repeater;
-    if r.enabled && r.mode == RepeaterMode::Radial {
-        let n = r.radial_count.clamp(1, 256);
-        if n <= 1 {
-            return vec![(Vec3::ZERO, 0.0, 1.0, 1.0)];
+    let single = || {
+        vec![RepeaterCell {
+            offset: Vec3::ZERO,
+            rotation: [0.0; 3],
+            scale: 1.0,
+            opacity: 1.0,
+        }]
+    };
+    if !r.enabled {
+        return single();
+    }
+    match r.mode {
+        RepeaterMode::Array3d => {
+            // Count is a Property: fractional part fades the
+            // last copy in, so keyframing count grows the row.
+            let count_f = r.array_count.eval(t);
+            if !count_f.is_finite() || count_f <= 0.0 {
+                return Vec::new();
+            }
+            let count_f = count_f.min(256.0);
+            let n = count_f.ceil() as u32;
+            let offset = Vec3::new(
+                r.array_offset[0].eval(t),
+                r.array_offset[1].eval(t),
+                r.array_offset[2].eval(t),
+            );
+            let rotation = [
+                r.array_rotation[0].eval(t),
+                r.array_rotation[1].eval(t),
+                r.array_rotation[2].eval(t),
+            ];
+            let scale_step = r.array_scale.eval(t);
+            let scale_step = if scale_step.is_finite() {
+                scale_step.clamp(0.01, 4.0)
+            } else {
+                1.0
+            };
+            (0..n)
+                .map(|i| {
+                    let k = i as f64;
+                    let fade = (count_f - k).clamp(0.0, 1.0);
+                    RepeaterCell {
+                        offset: offset.scale(k),
+                        rotation: [
+                            rotation[0] * k,
+                            rotation[1] * k,
+                            rotation[2] * k,
+                        ],
+                        scale: scale_step.powf(k),
+                        opacity: r.opacity_decay.powf(k) * fade,
+                    }
+                })
+                .filter(|c| c.opacity > 0.001)
+                .collect()
         }
-        return (0..n)
-            .map(|i| {
-                let a = (r.radial_start_deg + 360.0 * i as f64 / n as f64).to_radians();
-                (
-                    Vec3::new(a.cos() * r.radial_radius, a.sin() * r.radial_radius, 0.0),
-                    a.to_degrees() + 90.0 + r.rotation_step * i as f64,
-                    r.scale_decay.powf(i as f64),
-                    r.opacity_decay.powf(i as f64),
-                )
-            })
-            .collect();
-    }
-    if !r.enabled || (r.count_x <= 1 && r.count_y <= 1) {
-        return vec![(Vec3::ZERO, 0.0, 1.0, 1.0)];
-    }
-    let mut cells = Vec::new();
-    let cx = (r.count_x as f64 - 1.0) / 2.0;
-    let cy = (r.count_y as f64 - 1.0) / 2.0;
-    for j in 0..r.count_y {
-        for i in 0..r.count_x {
-            let dx = i as f64 - cx;
-            let dy = j as f64 - cy;
-            let step = dx.abs().max(dy.abs());
-            cells.push((
-                Vec3::new(dx * r.spacing_x, dy * r.spacing_y, 0.0),
-                r.rotation_step * step,
-                r.scale_decay.powf(step),
-                r.opacity_decay.powf(step),
-            ));
+        RepeaterMode::Radial => {
+            let n = r.radial_count.clamp(1, 256);
+            if n <= 1 {
+                return single();
+            }
+            (0..n)
+                .map(|i| {
+                    let a = (r.radial_start_deg + 360.0 * i as f64 / n as f64).to_radians();
+                    RepeaterCell {
+                        offset: Vec3::new(
+                            a.cos() * r.radial_radius,
+                            a.sin() * r.radial_radius,
+                            0.0,
+                        ),
+                        rotation: [0.0, 0.0, a.to_degrees() + 90.0 + r.rotation_step * i as f64],
+                        scale: r.scale_decay.powf(i as f64),
+                        opacity: r.opacity_decay.powf(i as f64),
+                    }
+                })
+                .collect()
+        }
+        RepeaterMode::Grid => {
+            if r.count_x <= 1 && r.count_y <= 1 {
+                return single();
+            }
+            let mut cells = Vec::new();
+            let cx = (r.count_x as f64 - 1.0) / 2.0;
+            let cy = (r.count_y as f64 - 1.0) / 2.0;
+            for j in 0..r.count_y {
+                for i in 0..r.count_x {
+                    let dx = i as f64 - cx;
+                    let dy = j as f64 - cy;
+                    let step = dx.abs().max(dy.abs());
+                    cells.push(RepeaterCell {
+                        offset: Vec3::new(dx * r.spacing_x, dy * r.spacing_y, 0.0),
+                        rotation: [0.0, 0.0, r.rotation_step * step],
+                        scale: r.scale_decay.powf(step),
+                        opacity: r.opacity_decay.powf(step),
+                    });
+                }
+            }
+            cells
         }
     }
-    cells
 }
 
 fn layer_source(
