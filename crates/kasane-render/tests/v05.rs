@@ -263,6 +263,9 @@ fn mask_stays_aligned_when_effect_pads() {
         shape: MaskShape::Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 },
         feather: 0.0,
         enabled: true,
+        expansion: 0.0,
+        keyframes: Vec::new(),
+        vertex_feathers: Vec::new(),
     });
     add_effect(&mut p, c, id, EffectKind::Glow);
     let f = render(&p, c, 0.0);
