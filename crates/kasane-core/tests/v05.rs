@@ -111,7 +111,7 @@ fn partial_material_json_fills_defaults() {
 
 #[test]
 fn new_effect_kinds_registered() {
-    assert_eq!(EffectKind::ALL.len(), 28);
+    assert_eq!(EffectKind::ALL.len(), 30);
     let cases = [
         (EffectKind::FractalNoise, "フラクタルノイズ", 6),
         (EffectKind::TurbulentDisplace, "タービュレントディスプレイス", 4),
