@@ -9,8 +9,12 @@ pub mod demo_v04;
 pub mod demo_v05;
 pub mod demo_v06;
 pub mod demo_v07;
+pub mod demo_v08;
+pub mod demo_v09;
+pub mod demo_v10;
 pub mod export;
 pub mod footage;
+pub mod interp;
 pub mod provider;
 pub mod proxy;
 pub mod queue;
@@ -26,7 +30,8 @@ pub use deliver::{DeliverPreset, ExportReport, LoudnessReport};
 pub use export::{export_mp4, export_mp4_parallel, ExportFormat, ExportSettings};
 pub use queue::{JobState, QueueEvent};
 pub use model_loader::{load_model, model_info};
-pub use provider::MediaProvider;
+pub use interp::{blend_frames, estimate_translation, flow_interpolate};
+pub use provider::{freeze_frame_to_png, MediaProvider};
 pub use tools::{find_tools, probe_media, FfmpegTools, MediaInfo};
 
 #[derive(Debug)]
