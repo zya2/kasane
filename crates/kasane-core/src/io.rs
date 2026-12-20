@@ -217,6 +217,42 @@ fn sanitize(project: &mut Project) {
             layer.repeater.count_x = layer.repeater.count_x.clamp(1, 64);
             layer.repeater.count_y = layer.repeater.count_y.clamp(1, 64);
             layer.repeater.radial_count = layer.repeater.radial_count.clamp(1, 256);
+            if layer.backface_asset.map(|id| !asset_ids.contains(&id)).unwrap_or(false) {
+                layer.backface_asset = None;
+                if layer.backface == crate::model::BackfaceMode::Asset {
+                    layer.backface = crate::model::BackfaceMode::Mirror;
+                }
+            }
+            for c in &mut layer.backface_color {
+                if !c.is_finite() { *c = 1.0; }
+                *c = c.clamp(0.0, 1.0);
+            }
+            {
+                let ex = &mut layer.extrusion;
+                ex.bevel_segments = ex.bevel_segments.clamp(1, 8);
+                if !ex.detail.is_finite() { ex.detail = 3.0; }
+                ex.detail = ex.detail.clamp(1.0, 32.0);
+                if !ex.threshold.is_finite() { ex.threshold = 0.5; }
+                ex.threshold = ex.threshold.clamp(0.01, 0.99);
+                for m in [&mut ex.front, &mut ex.side, &mut ex.bevel_material] {
+                    for c in &mut m.color {
+                        if !c.is_finite() { *c = 1.0; }
+                        *c = c.clamp(0.0, 1.0);
+                    }
+                    if !m.metallic.is_finite() { m.metallic = 0.0; }
+                    m.metallic = m.metallic.clamp(0.0, 1.0);
+                    if !m.roughness.is_finite() { m.roughness = 0.5; }
+                    m.roughness = m.roughness.clamp(0.02, 1.0);
+                }
+                let dangling = match ex.env_source {
+                    crate::model::EnvSource::Layer(id) => id == layer.id || !layer_ids.contains(&id),
+                    crate::model::EnvSource::Asset(id) => !asset_ids.contains(&id),
+                    crate::model::EnvSource::Comp(id) => !comp_ids.contains(&id),
+                    crate::model::EnvSource::None => false,
+                };
+                if dangling { ex.env_source = crate::model::EnvSource::None; }
+                if ex.enabled { layer.is_3d = true; }
+            }
             for mask in &mut layer.masks {
                 if !mask.feather.is_finite() { mask.feather = 0.0; }
                 mask.feather = mask.feather.clamp(0.0, 500.0);
