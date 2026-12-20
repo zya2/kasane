@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release exe
+        run: cargo build --release -p kasane-app
+      - name: Download FFmpeg (gyan.dev essentials build)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
+          $bin = Get-ChildItem -Recurse -Directory ffmpeg-extract | Where-Object Name -eq "bin" | Select-Object -First 1
+          Copy-Item "$($bin.FullName)\ffmpeg.exe" .
+          Copy-Item "$($bin.FullName)\ffprobe.exe" .
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\release\kasane.exe dist\
+          Copy-Item ffmpeg.exe, ffprobe.exe dist\
+          Copy-Item README.md, CHANGELOG.md, LICENSE dist\
+          $zip = "kasane-$env:GITHUB_REF_NAME-windows.zip"
+          Compress-Archive -Path dist\* -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kasane-windows
+          path: kasane-*-windows.zip*
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            kasane-*-windows.zip
+            kasane-*-windows.zip.sha256
