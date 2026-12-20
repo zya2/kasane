@@ -103,7 +103,7 @@ impl App {
                             ui.label("サンプル間隔（f、0=現在フレームのみ）");
                             ui.add(egui::DragValue::new(&mut self.roto_sample_interval).range(0..=300));
                         });
-                        ui.label("シード色の領域からマスクパスを生成します。マスクパスの補間は未対応のため、間隔サンプルはフレームごとのマスク（現在フレーム分だけ有効）として追加され、有効化を切り替えて使います。");
+                        ui.label("シード色の領域からマスクパスを生成します。間隔サンプルは1枚のマスクのキーフレームになり、頂点数が違っても間が補間されます。");
                     }
                 }
                 ui.horizontal(|ui| {
@@ -378,37 +378,40 @@ impl App {
                 };
                 self.checkpoint();
                 let count = masks.len();
+                let mask_id = self.editor.project.alloc_id();
                 if let Some(comp) = self.editor.project.comp_mut(comp_id) {
                     if let Some(layer) = comp.layer_mut(layer_id) {
-                        layer.masks.retain(|m| !m.name.starts_with("ロト "));
-                    }
-                }
-                for (i, (frame, polygon)) in masks.into_iter().enumerate() {
-                    let mask_id = self.editor.project.alloc_id();
-                    if let Some(comp) = self.editor.project.comp_mut(comp_id) {
-                        if let Some(layer) = comp.layer_mut(layer_id) {
-                            layer.masks.push(Mask {
-                                id: mask_id,
-                                name: format!("ロト {frame:.0}f"),
-                                mode: MaskMode::Add,
-                                shape: MaskShape::Path {
-                                    points: polygon
-                                        .iter()
-                                        .map(|(x, y)| ([*x, *y], [0.0, 0.0], [0.0, 0.0]))
-                                        .collect(),
-                                    closed: true,
-                                },
-                                feather: 0.0,
-                                // Only the current-frame mask starts
-                                // enabled; sampled masks are switched
-                                // manually (no mask interpolation).
-                                enabled: i == 0,
-                            });
+                        layer.masks.retain(|m| !m.name.starts_with("ロト"));
+                        let mut sorted = masks;
+                        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        let shape_of = |polygon: &Vec<(f64, f64)>| MaskShape::Path {
+                            points: polygon
+                                .iter()
+                                .map(|(x, y)| ([*x, *y], [0.0, 0.0], [0.0, 0.0]))
+                                .collect(),
+                            closed: true,
+                        };
+                        let mut mask = Mask {
+                            id: mask_id,
+                            name: "ロト（簡易）".into(),
+                            mode: MaskMode::Add,
+                            shape: shape_of(&sorted[0].1),
+                            feather: 2.0,
+                            expansion: 0.0,
+                            keyframes: Vec::new(),
+                            vertex_feathers: Vec::new(),
+                            enabled: true,
+                        };
+                        for (frame, polygon) in &sorted {
+                            mask.shape = shape_of(polygon);
+                            mask.set_keyframe(*frame);
                         }
+                        mask.shape = shape_of(&sorted[0].1);
+                        layer.masks.push(mask);
                     }
                 }
                 self.status = if count > 1 {
-                    format!("簡易ロト完了: {count}枚のマスクを作成（現在フレーム分が有効、他は切り替えて使用）")
+                    format!("簡易ロト完了: {count}点のマスクキーフレームを作成（間は補間されます）")
                 } else {
                     "簡易ロト完了: 現在フレームのマスクを作成".into()
                 };
