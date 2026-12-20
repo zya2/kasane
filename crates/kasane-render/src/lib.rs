@@ -6,6 +6,7 @@
 //! math; the `SourceProvider` + render-graph node list are the seam
 //! where a wgpu backend will plug in without touching the model.
 
+pub mod cloth;
 pub mod effects;
 pub mod extrude;
 pub mod frame;
