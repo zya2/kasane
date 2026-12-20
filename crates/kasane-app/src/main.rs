@@ -501,6 +501,149 @@ fn run_demo_v07(dir: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Headless v0.8 verification: plate-compositing demo (dune
+/// freeze plate + man plate + green-screen woman plate with
+/// chroma key, roto brush, interpolated mask, optical-flow
+/// slow motion), stills + MP4.
+/// Usage: kasane --demo-v08 <output-dir>
+fn run_demo_v08(dir: PathBuf) -> Result<(), String> {
+    let tools = kasane_media::find_tools().map_err(|e| e.to_string())?;
+    let (project, project_path) =
+        kasane_media::demo_v08::build_demo_v08(&dir, &tools).map_err(|e| e.to_string())?;
+    println!("demo project: {}", project_path.display());
+    let comp_id = project.active_comp.unwrap();
+    let mut provider = kasane_media::MediaProvider::new(Some(tools.clone()));
+    for (name, t) in [
+        ("v08-stand.png", 10.0),
+        ("v08-leap.png", 95.0),
+        ("v08-reveal.png", 170.0),
+    ] {
+        let started = std::time::Instant::now();
+        let frame = kasane_render::render_frame(
+            &project, comp_id, t, &mut provider,
+            kasane_render::RenderOptions { scale: 1.0, motion_blur: None },
+        ).ok_or("render failed")?;
+        kasane_media::provider::save_png(&frame, &dir.join(name))
+            .map_err(|e| e.to_string())?;
+        println!("still {name} in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let settings = kasane_media::ExportSettings {
+        encoder: Some("libx264".into()),
+        preset: "veryfast".into(),
+        include_audio: false,
+        ..Default::default()
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    kasane_media::export::export_mp4_parallel(
+        &tools, &project, comp_id, &dir.join("demo-v08.mp4"), &settings, 0, &cancel,
+        &mut |done, total| {
+            if done % 30 == 0 || done == total {
+                println!("export {done}/{total}");
+            }
+        },
+    ).map_err(|e| e.to_string())?;
+    println!("exported demo-v08.mp4 in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+
+/// Headless v0.9 verification: cloth-simulation demo (woman
+/// plate with Verlet cloth, foot pins released at frame 60,
+/// keyframed wind blows her away undulating, man revealed),
+/// stills + MP4.
+/// Usage: kasane --demo-v09 <output-dir>
+fn run_demo_v09(dir: PathBuf) -> Result<(), String> {
+    let tools = kasane_media::find_tools().map_err(|e| e.to_string())?;
+    let (project, project_path) =
+        kasane_media::demo_v09::build_demo_v09(&dir, &tools).map_err(|e| e.to_string())?;
+    println!("demo project: {}", project_path.display());
+    let comp_id = project.active_comp.unwrap();
+    let mut provider = kasane_media::MediaProvider::new(Some(tools.clone()));
+    for (name, t) in [
+        ("v09-stand.png", 10.0),
+        ("v09-flutter.png", 42.0),
+        ("v09-fly.png", 74.0),
+        ("v09-float.png", 202.0),
+        ("v09-scatter.png", 320.0),
+    ] {
+        let started = std::time::Instant::now();
+        let frame = kasane_render::render_frame(
+            &project, comp_id, t, &mut provider,
+            kasane_render::RenderOptions { scale: 1.0, motion_blur: None },
+        ).ok_or("render failed")?;
+        kasane_media::provider::save_png(&frame, &dir.join(name))
+            .map_err(|e| e.to_string())?;
+        println!("still {name} in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let settings = kasane_media::ExportSettings {
+        encoder: Some("libx264".into()),
+        preset: "veryfast".into(),
+        include_audio: false,
+        ..Default::default()
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    kasane_media::export::export_mp4_parallel(
+        &tools, &project, comp_id, &dir.join("demo-v09.mp4"), &settings, 0, &cancel,
+        &mut |done, total| {
+            if done % 30 == 0 || done == total {
+                println!("export {done}/{total}");
+            }
+        },
+    ).map_err(|e| e.to_string())?;
+    println!("exported demo-v09.mp4 in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Headless v0.10 verification: cloth-fix demo (self-collision,
+/// stretch limit, hair band fix, array phase + distance haze),
+/// stills + MP4.
+/// Usage: kasane --demo-v10 <output-dir>
+fn run_demo_v10(dir: PathBuf) -> Result<(), String> {
+    let tools = kasane_media::find_tools().map_err(|e| e.to_string())?;
+    let (project, project_path) =
+        kasane_media::demo_v10::build_demo_v10(&dir, &tools).map_err(|e| e.to_string())?;
+    println!("demo project: {}", project_path.display());
+    let comp_id = project.active_comp.unwrap();
+    let mut provider = kasane_media::MediaProvider::new(Some(tools.clone()));
+    for (name, t) in [
+        ("v10-stand.png", 10.0),
+        ("v10-flutter.png", 42.0),
+        ("v10-fly.png", 74.0),
+        ("v10-float.png", 202.0),
+        ("v10-scatter.png", 320.0),
+    ] {
+        let started = std::time::Instant::now();
+        let frame = kasane_render::render_frame(
+            &project, comp_id, t, &mut provider,
+            kasane_render::RenderOptions { scale: 1.0, motion_blur: None },
+        ).ok_or("render failed")?;
+        kasane_media::provider::save_png(&frame, &dir.join(name))
+            .map_err(|e| e.to_string())?;
+        println!("still {name} in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let settings = kasane_media::ExportSettings {
+        encoder: Some("libx264".into()),
+        preset: "veryfast".into(),
+        include_audio: false,
+        ..Default::default()
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    kasane_media::export::export_mp4_parallel(
+        &tools, &project, comp_id, &dir.join("demo-v10.mp4"), &settings, 0, &cancel,
+        &mut |done, total| {
+            if done % 30 == 0 || done == total {
+                println!("export {done}/{total}");
+            }
+        },
+    ).map_err(|e| e.to_string())?;
+    println!("exported demo-v10.mp4 in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
 /// Headless masterpiece: build 『かさねの街』 (75s showcase),
 /// render stills and export the full MP4 via the deliver path.
 /// Usage: kasane --masterpiece <output-dir> [--stills-only]
@@ -642,6 +785,36 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--demo-v08") {
+        let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-demo-v08"));
+        match run_demo_v08(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("demo-v08 failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--demo-v09") {
+        let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-demo-v09"));
+        match run_demo_v09(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("demo-v09 failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--demo-v10") {
+        let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-demo-v10"));
+        match run_demo_v10(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("demo-v10 failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--repro") {
         let dir = args.get(pos + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("kasane-repro"));
         let target = args.get(pos + 2).map(PathBuf::from).unwrap_or_default();
@@ -693,6 +866,15 @@ fn main() -> eframe::Result<()> {
             }
             if args.iter().any(|a| a == "--open-demo-v07") {
                 app.open_demo_v07();
+            }
+            if args.iter().any(|a| a == "--open-demo-v08") {
+                app.open_demo_v08();
+            }
+            if args.iter().any(|a| a == "--open-demo-v09") {
+                app.open_demo_v09();
+            }
+            if args.iter().any(|a| a == "--open-demo-v10") {
+                app.open_demo_v10();
             }
             if let Some(pos) = args.iter().position(|a| a == "--open-project") {
                 if let Some(path) = args.get(pos + 1) {
