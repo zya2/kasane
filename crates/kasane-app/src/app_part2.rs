@@ -72,6 +72,7 @@ impl App {
             else if i.key_pressed(egui::Key::Z) && !i.modifiers.ctrl { Some(Tool::Zoom) }
             else if i.key_pressed(egui::Key::C) { Some(Tool::Camera) }
             else if i.key_pressed(egui::Key::G) { Some(Tool::Pen) }
+            else if i.key_pressed(egui::Key::B) { Some(Tool::RotoBrush) }
             else if i.key_pressed(egui::Key::T) { Some(Tool::Text) }
             else if i.key_pressed(egui::Key::Q) { Some(Tool::Shape) }
             else { None }
@@ -480,7 +481,7 @@ impl App {
         // AE-style tool bar + preview controls.
         egui::TopBottomPanel::top("tool_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                for tool in [Tool::Select, Tool::Hand, Tool::Zoom, Tool::Camera, Tool::Pen, Tool::Text, Tool::Shape] {
+                for tool in [Tool::Select, Tool::Hand, Tool::Zoom, Tool::Camera, Tool::Pen, Tool::RotoBrush, Tool::Text, Tool::Shape] {
                     if tool_button(ui, tool, self.tool == tool).clicked() {
                         self.tool = tool;
                     }
