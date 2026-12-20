@@ -122,6 +122,7 @@ pub enum PendingAction {
     OpenDialog,
     OpenPath(PathBuf),
     Demo,
+    DemoV07,
     Quit,
 }
 
@@ -655,6 +656,7 @@ impl App {
             PendingAction::OpenDialog => self.open_project(),
             PendingAction::OpenPath(path) => self.open_project_path(path),
             PendingAction::Demo => self.open_demo(),
+            PendingAction::DemoV07 => self.open_demo_v07(),
             PendingAction::Quit => {
                 self.save_workspace_now();
                 self.allow_close = true;
@@ -988,6 +990,35 @@ impl App {
                 self.unsaved = false;
                 self.last_autosave = Instant::now();
                 self.status = "v0.6デモを開きました（3Dモデル＋動画反射。モデルレイヤーを選ぶと環境ソースを変更できます）".into();
+            }
+            Err(e) => self.status = format!("デモ生成に失敗: {e}"),
+        }
+    }
+
+    pub fn open_demo_v07(&mut self) {
+        let dir = std::env::temp_dir().join("kasane-demo-v07");
+        let tools = match self.tools.clone() {
+            Some(t) => t,
+            None => {
+                self.status = "v0.7デモ生成にはFFmpegが必要です".into();
+                return;
+            }
+        };
+        match kasane_media::demo_v07::build_demo_v07(&dir, &tools) {
+            Ok((project, path)) => {
+                self.comp_id = project.active_comp.or_else(|| project.compositions.first().map(|c| c.id)).unwrap_or(0);
+                self.editor = Editor::new(project);
+                self.project_path = Some(path);
+                self.playhead = 105.0;
+                self.selected_layer = None;
+                self.provider.clear_caches();
+                self.waveform_cache.clear();
+                self.reset_footage_state();
+                self.preview_scale = 0.5;
+                self.mark_dirty();
+                self.unsaved = false;
+                self.last_autosave = Instant::now();
+                self.status = "v0.7デモを開きました（2.5D看板群＋Array3dポスター配列。再生でカメラが回り込みます）".into();
             }
             Err(e) => self.status = format!("デモ生成に失敗: {e}"),
         }
