@@ -1,0 +1,19 @@
+[package]
+name = "kasane-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kasane（かさね）media: FFmpeg I/O, asset decoding, text rasterising, waveform, export"
+
+[dependencies]
+kasane-core = { path = "../kasane-core" }
+kasane-render = { path = "../kasane-render" }
+serde.workspace = true
+serde_json.workspace = true
+fontdb = "0.23"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tga", "webp"] }
+gltf = "1"
+tobj = "4"
+stl_io = "0.11"
