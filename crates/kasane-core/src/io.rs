@@ -207,8 +207,18 @@ fn sanitize(project: &mut Project) {
                     let d = &defs[effect.params.len()];
                     effect.params.push(crate::model::EffectParam {
                         name: d.0.to_string(),
-                        prop: crate::anim::Property::new(d.3),
+                        prop: crate::anim::Property::new(d.1),
                     });
+                }
+            }
+            for effect in &mut layer.effects {
+                // Cloth pins: normalised 0..1 coordinates; drop
+                // non-finite entries and bound the count.
+                effect.cloth_pins.retain(|pin| pin.iter().all(|v| v.is_finite()));
+                effect.cloth_pins.truncate(256);
+                for pin in &mut effect.cloth_pins {
+                    pin[0] = pin[0].clamp(0.0, 1.0);
+                    pin[1] = pin[1].clamp(0.0, 1.0);
                 }
             }
             layer.echo.samples = layer.echo.samples.min(32);
