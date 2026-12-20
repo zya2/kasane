@@ -1,0 +1,12 @@
+[package]
+name = "kasane-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kasane（かさね）compositor: shared preview/export renderer (CPU reference, wgpu-ready graph)"
+
+[dependencies]
+kasane-core = { path = "../kasane-core" }
+serde.workspace = true
+serde_json.workspace = true
