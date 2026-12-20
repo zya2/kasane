@@ -786,6 +786,32 @@ impl App {
                         );
                     }
                 } else {
+                // Extruded logo: draw the solid box (front bevel
+                // plane to back plane) behind the front quad.
+                if layer.extrusion.enabled {
+                    let t = self.playhead;
+                    let depth = layer.extrusion.depth.eval(t).clamp(0.0, 4000.0);
+                    let bevel = layer.extrusion.bevel.eval(t).clamp(0.0, 400.0);
+                    let box_corners = [
+                        (0.0, 0.0, -bevel), (w, 0.0, -bevel), (w, h, -bevel), (0.0, h, -bevel),
+                        (0.0, 0.0, depth), (w, 0.0, depth), (w, h, depth), (0.0, h, depth),
+                    ];
+                    let bpts: Vec<Option<egui::Pos2>> = box_corners
+                        .iter()
+                        .map(|(x, y, z)| to_screen(world.transform_point(Vec3::new(*x, *y, *z))))
+                        .collect();
+                    let edge_col = if selected {
+                        egui::Color32::from_rgb(255, 210, 60)
+                    } else {
+                        egui::Color32::from_rgb(255, 170, 60)
+                    };
+                    for (a, b) in [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)] {
+                        if let (Some(pa), Some(pb)) = (bpts[a], bpts[b]) {
+                            painter.line_segment([pa, pb],
+                                egui::Stroke::new(if selected { 1.8_f32 } else { 1.0_f32 }, edge_col));
+                        }
+                    }
+                }
                 let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
                 let pts: Vec<Option<egui::Pos2>> = corners
                     .iter()
@@ -824,6 +850,65 @@ impl App {
                         pts.iter().map(|p| p.x).sum::<f32>() / 4.0,
                         pts.iter().map(|p| p.y).sum::<f32>() / 4.0,
                     );
+                    // 3D array copies as wireframe planes so the
+                    // depth row is visible while arranging.
+                    if layer.repeater.enabled && layer.repeater.mode == RepeaterMode::Array3d {
+                        let t = self.playhead;
+                        let count = layer.repeater.array_count.eval(t).clamp(0.0, 64.0);
+                        let n = count.ceil() as u32;
+                        let offset = Vec3::new(
+                            layer.repeater.array_offset[0].eval(t),
+                            layer.repeater.array_offset[1].eval(t),
+                            layer.repeater.array_offset[2].eval(t),
+                        );
+                        let rot = [
+                            layer.repeater.array_rotation[0].eval(t),
+                            layer.repeater.array_rotation[1].eval(t),
+                            layer.repeater.array_rotation[2].eval(t),
+                        ];
+                        let scale_step = layer.repeater.array_scale.eval(t).clamp(0.01, 4.0);
+                        let anchor = layer.transform.anchor_at(t);
+                        for i in 1..n {
+                            let k = i as f64;
+                            let sc = scale_step.powf(k);
+                            let m = world
+                                .mul(Mat4::translation(offset.scale(k)))
+                                .mul(Mat4::translation(anchor))
+                                .mul(Mat4::rotation_z(rot[2] * k))
+                                .mul(Mat4::rotation_y(rot[1] * k))
+                                .mul(Mat4::rotation_x(rot[0] * k))
+                                .mul(Mat4::scaling(Vec3::new(sc, sc, 1.0)))
+                                .mul(Mat4::translation(anchor.scale(-1.0)));
+                            let cpts: Vec<Option<egui::Pos2>> = corners
+                                .iter()
+                                .map(|(x, y)| to_screen(m.transform_point(Vec3::new(*x, *y, 0.0))))
+                                .collect();
+                            if cpts.iter().all(|p| p.is_some()) {
+                                let cpts: Vec<egui::Pos2> =
+                                    cpts.into_iter().map(|p| p.unwrap()).collect();
+                                painter.add(egui::Shape::convex_polygon(
+                                    cpts.clone(),
+                                    egui::Color32::from_rgba_unmultiplied(255, 200, 60, 28),
+                                    egui::Stroke::NONE,
+                                ));
+                                for j in 0..4 {
+                                    painter.line_segment(
+                                        [cpts[j], cpts[(j + 1) % 4]],
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            egui::Color32::from_rgb(255, 200, 60),
+                                        ),
+                                    );
+                                }
+                                hit_quads.push((layer.id, [
+                                    (cpts[0].x as f64, cpts[0].y as f64),
+                                    (cpts[1].x as f64, cpts[1].y as f64),
+                                    (cpts[2].x as f64, cpts[2].y as f64),
+                                    (cpts[3].x as f64, cpts[3].y as f64),
+                                ]));
+                            }
+                        }
+                    }
                     painter.text(
                         centroid,
                         egui::Align2::CENTER_CENTER,
