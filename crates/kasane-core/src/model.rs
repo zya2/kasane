@@ -559,15 +559,432 @@ pub enum MaskShape {
     },
 }
 
+/// One keyframed mask shape (v0.8). `frame` is in comp frames,
+/// like every other keyframe time in the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskKeyframe {
+    pub frame: f64,
+    pub shape: MaskShape,
+    /// Feather width in px at this keyframe.
+    pub feather: f64,
+    /// Per-vertex feather (Path vertices; empty = `feather` for
+    /// every vertex).
+    #[serde(default)]
+    pub vertex_feathers: Vec<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mask {
     pub id: Id,
     pub name: String,
     pub mode: MaskMode,
     pub shape: MaskShape,
-    /// Feather radius in px.
+    /// Feather width in px (full alpha transition width; the
+    /// SDF renderer reaches full alpha `feather / 2` inside the
+    /// edge). With keyframes this is the "current" value the UI
+    /// edits; `eval_at` uses the keyframed values instead.
     pub feather: f64,
     pub enabled: bool,
+    /// Mask expansion in px: positive grows the mask, negative
+    /// shrinks it (AE mask expansion). Not keyframed.
+    #[serde(default)]
+    pub expansion: f64,
+    /// Shape keyframes, sorted by frame. Empty = static shape.
+    #[serde(default)]
+    pub keyframes: Vec<MaskKeyframe>,
+    /// Per-vertex feather for the static shape (Path vertices;
+    /// empty = `feather` for every vertex).
+    #[serde(default)]
+    pub vertex_feathers: Vec<f64>,
+}
+
+/// A mask evaluated at one time: a closed polygon in layer-local
+/// coordinates plus the feather at every polygon vertex.
+/// `vertex_feathers` always has the same length as `polygon`
+/// (interpolation resamples both together).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedMask {
+    pub polygon: Vec<(f64, f64)>,
+    /// Scalar feather at this time (interpolated).
+    pub feather: f64,
+    pub vertex_feathers: Vec<f64>,
+}
+
+impl Mask {
+    /// Evaluate the mask shape at comp frame `t`.
+    ///
+    /// Without keyframes this is the static shape. Outside the
+    /// keyframed range the end keyframe is held. Between two
+    /// keyframes both shapes are polygonised (Rect = 4 points,
+    /// Ellipse = 48 points, Path = flattened bezier), resampled
+    /// by arc length to a common vertex count
+    /// (`max(vertex counts, 32)`, capped at 256), aligned by the
+    /// rotation shift with the smallest total vertex distance,
+    /// then linearly interpolated. Feather and per-vertex
+    /// feathers interpolate along with the shape.
+    pub fn eval_at(&self, t: f64) -> EvaluatedMask {
+        if self.keyframes.is_empty() {
+            return eval_shape(&self.shape, self.feather, &self.vertex_feathers);
+        }
+        // Do not trust stored order (hand-edited JSON).
+        let mut keys: Vec<&MaskKeyframe> = self.keyframes.iter().collect();
+        keys.sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap_or(std::cmp::Ordering::Equal));
+        let first = keys[0];
+        let last = keys[keys.len() - 1];
+        if t <= first.frame {
+            return eval_shape(&first.shape, first.feather, &first.vertex_feathers);
+        }
+        if t >= last.frame {
+            return eval_shape(&last.shape, last.feather, &last.vertex_feathers);
+        }
+        let hi = keys.iter().position(|k| k.frame >= t).unwrap_or(keys.len() - 1);
+        let (a, b) = (keys[hi - 1], keys[hi]);
+        let span = b.frame - a.frame;
+        let u = if span > 1e-12 { (t - a.frame) / span } else { 0.0 };
+        interpolate_masks(a, b, u.clamp(0.0, 1.0))
+    }
+
+    /// Record the current shape / feather / vertex feathers as a
+    /// keyframe at `frame`, replacing any keyframe already there.
+    /// Keyframes stay sorted by frame.
+    pub fn set_keyframe(&mut self, frame: f64) {
+        let key = MaskKeyframe {
+            frame,
+            shape: self.shape.clone(),
+            feather: self.feather,
+            vertex_feathers: self.vertex_feathers.clone(),
+        };
+        if let Some(existing) = self
+            .keyframes
+            .iter_mut()
+            .find(|k| (k.frame - frame).abs() < 1e-9)
+        {
+            *existing = key;
+        } else {
+            self.keyframes.push(key);
+        }
+        self.keyframes
+            .sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    /// Remove the keyframe at `frame`. Returns false when there
+    /// was none.
+    pub fn remove_keyframe(&mut self, frame: f64) -> bool {
+        let before = self.keyframes.len();
+        self.keyframes.retain(|k| (k.frame - frame).abs() >= 1e-9);
+        self.keyframes.len() != before
+    }
+}
+
+/// Polygonise one shape, mapping per-vertex feathers onto the
+/// polygon vertices. Vertices without an authored feather fall
+/// back to the scalar `feather`.
+fn eval_shape(shape: &MaskShape, feather: f64, vertex_feathers: &[f64]) -> EvaluatedMask {
+    let vf = |i: usize| vertex_feathers.get(i).copied().unwrap_or(feather);
+    let (polygon, feathers): (Vec<(f64, f64)>, Vec<f64>) = match shape {
+        MaskShape::Rect { x, y, w, h } => (
+            vec![(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)],
+            (0..4).map(vf).collect(),
+        ),
+        MaskShape::Ellipse { x, y, w, h } => {
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            let (rx, ry) = (w / 2.0, h / 2.0);
+            let n = 48;
+            let polygon = (0..n)
+                .map(|i| {
+                    let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                    (cx + rx * a.cos(), cy + ry * a.sin())
+                })
+                .collect();
+            // Vertex feathers only map 1:1 when authored for all
+            // 48 polygon vertices; otherwise the scalar applies.
+            let feathers = if vertex_feathers.len() == n {
+                vertex_feathers.to_vec()
+            } else {
+                vec![feather; n]
+            };
+            (polygon, feathers)
+        }
+        MaskShape::Path { points, closed } => flatten_mask_path(points, *closed, feather, vertex_feathers),
+    };
+    EvaluatedMask {
+        polygon,
+        feather,
+        vertex_feathers: feathers,
+    }
+}
+
+/// Flatten a bezier mask path (24 steps per segment, matching the
+/// renderer's historical flattening), interpolating each
+/// segment's end-vertex feathers along the samples.
+fn flatten_mask_path(
+    points: &[([f64; 2], [f64; 2], [f64; 2])],
+    closed: bool,
+    feather: f64,
+    vertex_feathers: &[f64],
+) -> (Vec<(f64, f64)>, Vec<f64>) {
+    let n = points.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let vf = |i: usize| vertex_feathers.get(i).copied().unwrap_or(feather);
+    if n == 1 {
+        return (vec![(points[0].0[0], points[0].0[1])], vec![vf(0)]);
+    }
+    let segments = if closed { n } else { n - 1 };
+    let steps = 24;
+    let mut polygon = Vec::with_capacity(segments * steps + 1);
+    let mut feathers = Vec::with_capacity(segments * steps + 1);
+    for i in 0..segments {
+        let (p0, _, out_h) = points[i];
+        let j = (i + 1) % n;
+        let (p1, in_h, _) = points[j];
+        let c1 = [p0[0] + out_h[0], p0[1] + out_h[1]];
+        let c2 = [p1[0] + in_h[0], p1[1] + in_h[1]];
+        for s in 0..steps {
+            let u = s as f64 / steps as f64;
+            let v = 1.0 - u;
+            let x = v * v * v * p0[0]
+                + 3.0 * v * v * u * c1[0]
+                + 3.0 * v * u * u * c2[0]
+                + u * u * u * p1[0];
+            let y = v * v * v * p0[1]
+                + 3.0 * v * v * u * c1[1]
+                + 3.0 * v * u * u * c2[1]
+                + u * u * u * p1[1];
+            polygon.push((x, y));
+            feathers.push(vf(i) + (vf(j) - vf(i)) * u);
+        }
+    }
+    if !closed {
+        // The closing edge runs back to the first sample; keep the
+        // authored end vertex so the region matches the path.
+        polygon.push((points[n - 1].0[0], points[n - 1].0[1]));
+        feathers.push(vf(n - 1));
+    }
+    (polygon, feathers)
+}
+
+/// Arc-length resample a closed polygon (and its per-vertex
+/// feathers) to exactly `count` vertices, starting at vertex 0.
+fn resample_polygon(
+    polygon: &[(f64, f64)],
+    feathers: &[f64],
+    count: usize,
+) -> (Vec<(f64, f64)>, Vec<f64>) {
+    if polygon.is_empty() || count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let n = polygon.len();
+    let edge_len = |i: usize| {
+        let (ax, ay) = polygon[i];
+        let (bx, by) = polygon[(i + 1) % n];
+        ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt()
+    };
+    let total: f64 = (0..n).map(edge_len).sum();
+    if total <= 1e-12 {
+        return (
+            vec![polygon[0]; count],
+            vec![feathers.first().copied().unwrap_or(0.0); count],
+        );
+    }
+    let feather_at = |i: usize| feathers.get(i).copied().unwrap_or(0.0);
+    let mut out_poly = Vec::with_capacity(count);
+    let mut out_feather = Vec::with_capacity(count);
+    let mut edge = 0usize;
+    let mut edge_start = 0.0f64; // arc length at `edge`'s start
+    for i in 0..count {
+        let target = total * i as f64 / count as f64;
+        while edge < n - 1 && edge_start + edge_len(edge) < target {
+            edge_start += edge_len(edge);
+            edge += 1;
+        }
+        // The final edge wraps to vertex 0; targets never pass it.
+        let len = edge_len(edge);
+        let u = if len > 1e-12 {
+            ((target - edge_start) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (ax, ay) = polygon[edge];
+        let (bx, by) = polygon[(edge + 1) % n];
+        out_poly.push((ax + (bx - ax) * u, ay + (by - ay) * u));
+        let (fa, fb) = (feather_at(edge), feather_at((edge + 1) % n));
+        out_feather.push(fa + (fb - fa) * u);
+    }
+    (out_poly, out_feather)
+}
+
+fn interpolate_masks(a: &MaskKeyframe, b: &MaskKeyframe, u: f64) -> EvaluatedMask {
+    let ea = eval_shape(&a.shape, a.feather, &a.vertex_feathers);
+    let eb = eval_shape(&b.shape, b.feather, &b.vertex_feathers);
+    let feather = a.feather + (b.feather - a.feather) * u;
+    if ea.polygon.is_empty() || eb.polygon.is_empty() {
+        // Degenerate end shape: hold whichever side has area
+        // until the keyframe itself (avoids NaN resampling).
+        let held = if ea.polygon.is_empty() { eb } else { ea };
+        return EvaluatedMask { feather, ..held };
+    }
+    let count = ea.polygon.len().max(eb.polygon.len()).max(32).min(256);
+    let (pa, fa) = resample_polygon(&ea.polygon, &ea.vertex_feathers, count);
+    let (pb, fb) = resample_polygon(&eb.polygon, &eb.vertex_feathers, count);
+    // Align start vertices: try every rotation shift of B (and,
+    // for shapes authored with opposite winding, the reversed
+    // traversal) and keep the correspondence with the smallest
+    // total squared vertex distance. Reversal must win clearly,
+    // otherwise symmetric shapes would flip instead of move.
+    let shift_cost = |seq: &[(f64, f64)], shift: usize| -> f64 {
+        (0..count)
+            .map(|i| {
+                let (ax, ay) = pa[i];
+                let (bx, by) = seq[(i + shift) % count];
+                (bx - ax).powi(2) + (by - ay).powi(2)
+            })
+            .sum()
+    };
+    let best_shift = |seq: &[(f64, f64)]| -> (usize, f64) {
+        (0..count)
+            .map(|s| (s, shift_cost(seq, s)))
+            .fold((0, f64::INFINITY), |best, cur| {
+                if cur.1 < best.1 { cur } else { best }
+            })
+    };
+    let (shift, cost) = best_shift(&pb);
+    let pb_rev: Vec<(f64, f64)> = pb.iter().rev().copied().collect();
+    let fb_rev: Vec<f64> = fb.iter().rev().copied().collect();
+    let (rev_shift, rev_cost) = best_shift(&pb_rev);
+    let (pb, fb, shift) = if rev_cost < cost * 0.5 {
+        (pb_rev, fb_rev, rev_shift)
+    } else {
+        (pb, fb, shift)
+    };
+    let polygon = (0..count)
+        .map(|i| {
+            let (ax, ay) = pa[i];
+            let (bx, by) = pb[(i + shift) % count];
+            (ax + (bx - ax) * u, ay + (by - ay) * u)
+        })
+        .collect();
+    let vertex_feathers = (0..count)
+        .map(|i| fa[i] + (fb[(i + shift) % count] - fa[i]) * u)
+        .collect();
+    EvaluatedMask {
+        polygon,
+        feather,
+        vertex_feathers,
+    }
+}
+
+/// One rotobrush stroke (v0.8): a polyline in layer-local
+/// coordinates painted at one comp frame. Paint strokes
+/// (`erase = false`) define the kept region; erase strokes cut
+/// back into it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RotoStroke {
+    pub frame: f64,
+    pub points: Vec<[f64; 2]>,
+    /// Brush radius in px.
+    pub radius: f64,
+    pub erase: bool,
+    /// Edge softness in px (full transition width, centred on
+    /// the brush radius).
+    #[serde(default)]
+    pub feather: f64,
+}
+
+/// Rotobrush matte data for a layer. Strokes are keyframed by
+/// frame: the strokes of the latest keyframe at or before the
+/// current time apply (hold, no interpolation), and
+/// `propagate_to` copies them forward for the next keyframe.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RotoData {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub strokes: Vec<RotoStroke>,
+}
+
+impl RotoData {
+    /// Strokes of the latest keyframe at or before `t`; empty
+    /// when no keyframe exists yet.
+    pub fn strokes_at(&self, t: f64) -> Vec<&RotoStroke> {
+        let Some(latest) = self
+            .strokes
+            .iter()
+            .map(|s| s.frame)
+            .filter(|f| *f <= t + 1e-9)
+            .fold(None::<f64>, |acc, f| Some(acc.map_or(f, |a: f64| a.max(f))))
+        else {
+            return Vec::new();
+        };
+        self.strokes
+            .iter()
+            .filter(|s| (s.frame - latest).abs() < 1e-9)
+            .collect()
+    }
+
+    /// Copy the previous keyframe's strokes (the latest frame
+    /// strictly before `frame`) onto `frame`, replacing any
+    /// strokes already there. Returns how many strokes were
+    /// copied; 0 when there is no earlier keyframe.
+    pub fn propagate_to(&mut self, frame: f64) -> usize {
+        let Some(prev) = self
+            .strokes
+            .iter()
+            .map(|s| s.frame)
+            .filter(|f| *f < frame - 1e-9)
+            .fold(None::<f64>, |acc, f| Some(acc.map_or(f, |a: f64| a.max(f))))
+        else {
+            return 0;
+        };
+        let copied: Vec<RotoStroke> = self
+            .strokes
+            .iter()
+            .filter(|s| (s.frame - prev).abs() < 1e-9)
+            .map(|s| RotoStroke { frame, ..s.clone() })
+            .collect();
+        let count = copied.len();
+        self.strokes.retain(|s| (s.frame - frame).abs() >= 1e-9);
+        self.strokes.extend(copied);
+        count
+    }
+
+    /// Sorted unique keyframe frames that carry strokes.
+    pub fn keyframe_frames(&self) -> Vec<f64> {
+        let mut frames: Vec<f64> = Vec::new();
+        for stroke in &self.strokes {
+            if !frames.iter().any(|f| (f - stroke.frame).abs() < 1e-9) {
+                frames.push(stroke.frame);
+            }
+        }
+        frames.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        frames
+    }
+}
+
+/// Slow-motion / frame-interpolation mode for video layers
+/// (v0.8). Consumed by kasane-media; core only stores the choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlowMoMode {
+    #[default]
+    Off,
+    FrameBlend,
+    OpticalFlow,
+}
+
+impl SlowMoMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SlowMoMode::Off => "オフ",
+            SlowMoMode::FrameBlend => "フレームブレンド",
+            SlowMoMode::OpticalFlow => "オプティカルフロー",
+        }
+    }
+    pub const ALL: [SlowMoMode; 3] = [
+        SlowMoMode::Off,
+        SlowMoMode::FrameBlend,
+        SlowMoMode::OpticalFlow,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +1017,8 @@ pub enum EffectKind {
     FourColorGradient,
     LensFlare,
     PosterizeTime,
+    Cloth,
+    AtmosphericFog,
 }
 
 impl EffectKind {
@@ -633,6 +1052,8 @@ impl EffectKind {
             EffectKind::FourColorGradient => "4色グラデーション",
             EffectKind::LensFlare => "レンズフレア",
             EffectKind::PosterizeTime => "ポスタライズタイム",
+            EffectKind::Cloth => "布シミュレーション",
+            EffectKind::AtmosphericFog => "大気遠近（霞み）",
         }
     }
     /// (name, default, min, max) for each parameter.
@@ -696,6 +1117,72 @@ impl EffectKind {
             // コンポの fps 以上では無効 (中立)。renderer がサンプル
             // 時刻を量子化するので apply_effect 単体では何もしない。
             EffectKind::PosterizeTime => &[("フレームレート", 8.0, 1.0, 60.0)],
+            // Cloth simulation (v0.9). Forces are px/s^2 (wind is
+            // divided by 質量); ピン解除フレーム / 開始フレーム are
+            // layer-local frame times (30 fps reference: the sim
+            // clock is (t - 開始フレーム) / 30 seconds, dt = 1/60).
+            // ピン留め: 0=なし 1=上端 2=左端 3=右端 4=下端 5=四隅,
+            // plus free pins in `Effect::cloth_pins`.
+            // ピン解除フレーム < 0 means pins never release.
+            EffectKind::Cloth => &[
+                ("風 X", 500.0, -4000.0, 4000.0),
+                ("風 Y", 0.0, -4000.0, 4000.0),
+                ("風 Z", 0.0, -4000.0, 4000.0),
+                ("乱流", 0.7, 0.0, 3.0),
+                ("重力", 600.0, -4000.0, 4000.0),
+                ("硬さ", 0.85, 0.0, 1.0),
+                ("減衰", 0.02, 0.0, 0.5),
+                ("質量", 1.0, 0.1, 10.0),
+                ("ピン留め", 0.0, 0.0, 5.0),
+                ("ピン解除フレーム", -1.0, -1.0, 3600.0),
+                ("開始フレーム", 0.0, -300.0, 3600.0),
+                ("グリッド", 28.0, 4.0, 64.0),
+                ("シード", 1.0, 0.0, 999.0),
+                ("陰影", 0.65, 0.0, 1.0),
+                ("初速 X", 0.0, -2000.0, 2000.0),
+                ("初速 Y", 0.0, -2000.0, 2000.0),
+                ("初速 Z", 0.0, -2000.0, 2000.0),
+                ("余白", 420.0, 0.0, 2048.0),
+                ("うねり", 1.0, 0.0, 4.0),
+                // Region mask (normalised Y): particles outside
+                // [上, 下] stay at their rest position, with a
+                // smooth mobility ramp over 範囲ぼかし at each
+                // edge (hem / hair only cloth). 上=0, 下=1 (the
+                // defaults) applies to the whole layer.
+                ("適用範囲 上", 0.0, 0.0, 1.0),
+                ("適用範囲 下", 1.0, 0.0, 1.0),
+                ("範囲ぼかし", 0.15, 0.0, 0.5),
+                // 0 = single band [上, 下]; 1 = two bands
+                // (above 上 and below 下 move, middle stays —
+                // hair + hem only, torso still).
+                ("範囲モード", 0.0, 0.0, 1.0),
+                // v0.10 cloth fixes (appended; indices 0..22 unchanged):
+                // self-collision on/off, hard stretch limit (x rest
+                // length), silhouette boundary smoothing (0/1/2 =
+                // subdivision 1/2/4), collision thickness px
+                // (0 = auto from cell size).
+                ("自己衝突", 1.0, 0.0, 1.0),
+                ("最大伸び", 1.35, 1.0, 3.0),
+                ("境界滑らかさ", 1.0, 0.0, 2.0),
+                ("衝突厚み", 0.0, 0.0, 100.0),
+            ],
+            // Atmospheric perspective (v0.9): mix toward a haze
+            // colour, with contrast / saturation loss.
+            EffectKind::AtmosphericFog => &[
+                ("霞み量", 0.35, 0.0, 1.0),
+                ("霞み R", 0.82, 0.0, 1.0),
+                ("霞み G", 0.83, 0.0, 1.0),
+                ("霞み B", 0.80, 0.0, 1.0),
+                ("コントラスト低下", 0.5, 0.0, 1.0),
+                // v0.10 distance-linked haze: when 距離連動 >= 0.5 the
+                // renderer adjusts 霞み量 by camera distance:
+                // amount + 距離霞み * (distance - 基準距離) / 1000,
+                // clamped 0..1 (nearer = clearer, farther = hazier).
+                // Per array copy this is automatic.
+                ("距離連動", 0.0, 0.0, 1.0),
+                ("基準距離", 1200.0, 0.0, 10000.0),
+                ("距離霞み", 0.25, 0.0, 2.0),
+            ],
         }
     }
 }
@@ -712,10 +1199,16 @@ pub struct Effect {
     pub kind: EffectKind,
     pub enabled: bool,
     pub params: Vec<EffectParam>,
+    /// Free cloth pins (Cloth effect only): normalised layer
+    /// coordinates, 0..1 on both axes. The nearest grid particle
+    /// is pinned. Empty for every other effect kind; absent in
+    /// older project files.
+    #[serde(default)]
+    pub cloth_pins: Vec<[f64; 2]>,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 28] = [
+    pub const ALL: [EffectKind; 30] = [
         EffectKind::GaussianBlur,
         EffectKind::Glow,
         EffectKind::ColorAdjust,
@@ -744,20 +1237,23 @@ impl EffectKind {
         EffectKind::FourColorGradient,
         EffectKind::LensFlare,
         EffectKind::PosterizeTime,
+        EffectKind::Cloth,
+        EffectKind::AtmosphericFog,
     ];
     pub fn category(self) -> &'static str {
         match self {
             EffectKind::GaussianBlur | EffectKind::Sharpen => "ブラー＆シャープ",
             EffectKind::Glow | EffectKind::DropShadow => "描画",
             EffectKind::ColorAdjust | EffectKind::Posterize | EffectKind::Threshold
-            | EffectKind::Duotone | EffectKind::Invert => "カラー補正",
+            | EffectKind::Duotone | EffectKind::Invert
+            | EffectKind::AtmosphericFog => "カラー補正",
             EffectKind::RgbShift | EffectKind::Glitch | EffectKind::Pixelate
             | EffectKind::WaveWarp | EffectKind::Kaleidoscope => "ディストーション",
             EffectKind::Halftone | EffectKind::FilmGrain | EffectKind::Vignette => "スタイライズ",
             EffectKind::ChromaKey | EffectKind::LumaKey | EffectKind::HueKey => "キーイング",
             EffectKind::Extrude => "描画",
             EffectKind::CornerPin | EffectKind::MeshWarp
-            | EffectKind::TurbulentDisplace => "ディストーション",
+            | EffectKind::TurbulentDisplace | EffectKind::Cloth => "ディストーション",
             EffectKind::FractalNoise => "ノイズ＆グレイン",
             EffectKind::FourColorGradient | EffectKind::LensFlare => "描画",
             EffectKind::PosterizeTime => "時間",
@@ -779,6 +1275,7 @@ impl Effect {
                     prop: Property::new(*def),
                 })
                 .collect(),
+            cloth_pins: Vec::new(),
         }
     }
     pub fn param_at(&self, idx: usize, t: f64) -> f64 {
@@ -847,6 +1344,11 @@ pub struct Repeater {
     pub array_rotation: [Property; 3],
     #[serde(default = "array_scale_default")]
     pub array_scale: Property,
+    /// Array3d: cloth phase offset per copy, in frames. Copy k
+    /// evaluates cloth effects at t + k * phase, so copies do
+    /// not undulate in lockstep. Keyframable.
+    #[serde(default = "array_phase_default")]
+    pub array_phase: Property,
 }
 
 fn array_count_default() -> Property { Property::new(3.0) }
@@ -857,6 +1359,7 @@ fn array_rotation_default() -> [Property; 3] {
     [Property::new(0.0), Property::new(0.0), Property::new(0.0)]
 }
 fn array_scale_default() -> Property { Property::new(1.0) }
+fn array_phase_default() -> Property { Property::new(6.0) }
 
 fn radial_count_default() -> u32 { 8 }
 fn radial_radius_default() -> f64 { 300.0 }
@@ -879,6 +1382,7 @@ impl Default for Repeater {
             array_offset: array_offset_default(),
             array_rotation: array_rotation_default(),
             array_scale: array_scale_default(),
+            array_phase: array_phase_default(),
         }
     }
 }
@@ -1009,6 +1513,12 @@ pub struct Layer {
     /// True 3D extrusion (logo) settings; disabled by default.
     #[serde(default)]
     pub extrusion: ExtrusionData,
+    /// Rotobrush matte strokes; disabled by default.
+    #[serde(default)]
+    pub roto: RotoData,
+    /// Slow-motion frame interpolation mode (video layers).
+    #[serde(default)]
+    pub slowmo: SlowMoMode,
 }
 
 fn backface_color_default() -> [f64; 4] { [0.92, 0.90, 0.84, 1.0] }
@@ -1071,6 +1581,8 @@ impl Layer {
             backface_color: backface_color_default(),
             backface_asset: None,
             extrusion: ExtrusionData::default(),
+            roto: RotoData::default(),
+            slowmo: SlowMoMode::Off,
         }
     }
 
@@ -1408,6 +1920,7 @@ pub enum PropPath {
     ArrayOffset(usize),
     ArrayRotation(usize),
     ArrayScale,
+    ArrayPhase,
     ExtrudeDepth,
     ExtrudeBevel,
 }
@@ -1441,6 +1954,7 @@ impl PropPath {
             PropPath::ArrayOffset(i) => format!("配列 オフセット {}", AXIS.get(*i).copied().unwrap_or("?")),
             PropPath::ArrayRotation(i) => format!("配列 回転増分 {}", AXIS.get(*i).copied().unwrap_or("?")),
             PropPath::ArrayScale => "配列 スケール増分".into(),
+            PropPath::ArrayPhase => "配列 布の位相ずれ".into(),
             PropPath::ExtrudeDepth => "押し出し 深度".into(),
             PropPath::ExtrudeBevel => "押し出し ベベル".into(),
         }
@@ -1507,6 +2021,7 @@ impl Layer {
             PropPath::ArrayOffset(i) => self.repeater.array_offset.get(i),
             PropPath::ArrayRotation(i) => self.repeater.array_rotation.get(i),
             PropPath::ArrayScale => Some(&self.repeater.array_scale),
+            PropPath::ArrayPhase => Some(&self.repeater.array_phase),
             PropPath::ExtrudeDepth => Some(&self.extrusion.depth),
             PropPath::ExtrudeBevel => Some(&self.extrusion.bevel),
         }
@@ -1571,6 +2086,7 @@ impl Layer {
             PropPath::ArrayOffset(i) => self.repeater.array_offset.get_mut(i),
             PropPath::ArrayRotation(i) => self.repeater.array_rotation.get_mut(i),
             PropPath::ArrayScale => Some(&mut self.repeater.array_scale),
+            PropPath::ArrayPhase => Some(&mut self.repeater.array_phase),
             PropPath::ExtrudeDepth => Some(&mut self.extrusion.depth),
             PropPath::ExtrudeBevel => Some(&mut self.extrusion.bevel),
         }
@@ -1647,6 +2163,7 @@ impl Layer {
                     PropPath::ArrayRotation(1),
                     PropPath::ArrayRotation(2),
                     PropPath::ArrayScale,
+                    PropPath::ArrayPhase,
                 ],
             ));
         }
