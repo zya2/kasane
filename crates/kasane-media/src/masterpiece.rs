@@ -254,6 +254,9 @@ impl B {
             mode,
             shape,
             feather,
+            expansion: 0.0,
+            keyframes: Vec::new(),
+            vertex_feathers: Vec::new(),
             enabled: true,
         });
     }
