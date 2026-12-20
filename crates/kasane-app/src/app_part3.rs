@@ -296,6 +296,71 @@ impl App {
                         }
                     }
                 }
+                // v0.8: evaluated mask outline (keyframe
+                // interpolation), onion skin and roto strokes.
+                for mask in &layer.masks {
+                    if !mask.enabled {
+                        continue;
+                    }
+                    if !mask.keyframes.is_empty() {
+                        let ev = mask.eval_at(self.playhead);
+                        let pts: Vec<egui::Pos2> =
+                            ev.polygon.iter().map(|(x, y)| local_to_screen(*x, *y)).collect();
+                        let stroke = egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(80, 220, 255));
+                        for i in 0..pts.len() {
+                            painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+                        }
+                    }
+                    if self.onion_skin {
+                        for dt in -self.onion_range..=self.onion_range {
+                            if dt == 0 { continue; }
+                            let ev = mask.eval_at(self.playhead + dt as f64);
+                            let pts: Vec<egui::Pos2> =
+                                ev.polygon.iter().map(|(x, y)| local_to_screen(*x, *y)).collect();
+                            let fade = 1.0 - (dt.abs() as f32) / (self.onion_range as f32 + 1.0);
+                            let col = if dt < 0 {
+                                egui::Color32::from_rgba_unmultiplied(255, 90, 90, (160.0 * fade) as u8)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(90, 255, 140, (160.0 * fade) as u8)
+                            };
+                            let stroke = egui::Stroke::new(1.0_f32, col);
+                            for i in 0..pts.len() {
+                                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+                            }
+                        }
+                    }
+                }
+                if layer.roto.enabled || self.tool == Tool::RotoBrush {
+                    let draw_stroke = |pts_local: &[[f64; 2]], radius: f64, erase: bool, alpha: u8| {
+                        let col = if erase {
+                            egui::Color32::from_rgba_unmultiplied(255, 80, 80, alpha)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 170, 60, alpha)
+                        };
+                        let pts: Vec<egui::Pos2> =
+                            pts_local.iter().map(|p| local_to_screen(p[0], p[1])).collect();
+                        let w = (radius as f32 * scale).max(1.0);
+                        for i in 0..pts.len().saturating_sub(1) {
+                            painter.line_segment([pts[i], pts[i + 1]], egui::Stroke::new(w, col.gamma_multiply(0.35)));
+                        }
+                        for pos in &pts {
+                            painter.circle_filled(*pos, 2.0, col);
+                        }
+                    };
+                    if self.onion_skin {
+                        for dt in [-self.onion_range, self.onion_range] {
+                            for st in layer.roto.strokes_at(self.playhead + dt as f64) {
+                                draw_stroke(&st.points, st.radius, st.erase, 70);
+                            }
+                        }
+                    }
+                    for st in layer.roto.strokes_at(self.playhead) {
+                        draw_stroke(&st.points, st.radius, st.erase, 200);
+                    }
+                    if let Some(pts) = &self.roto_painting {
+                        draw_stroke(pts, self.roto_brush_radius, self.roto_brush_erase, 255);
+                    }
+                }
                 // Corner pin / mesh warp control points (param offsets
                 // from the base grid positions).
                 for effect in &layer.effects {
@@ -357,6 +422,74 @@ impl App {
                         ));
                     }
                 }
+                // v0.9: cloth wireframe + pins.
+                for effect in &layer.effects {
+                    if !effect.enabled || effect.kind != EffectKind::Cloth {
+                        continue;
+                    }
+                    if self.show_cloth_wire && src_w > 1.0 && src_h > 1.0 {
+                        let comp_fps = self
+                            .editor
+                            .project
+                            .active_comp
+                            .and_then(|id| self.editor.project.comp(id))
+                            .map(|c| c.fps)
+                            .unwrap_or(30.0);
+                        let (cols, rows, pts) = kasane_render::cloth::cloth_mesh_points_ctx(
+                            effect,
+                            src_w as u32,
+                            src_h as u32,
+                            self.playhead,
+                            kasane_render::cloth::ClothContext {
+                                fps: comp_fps,
+                                phase_frames: 0.0,
+                            },
+                        );
+                        let screen: Vec<egui::Pos2> =
+                            pts.iter().map(|(x, y)| local_to_screen(*x, *y)).collect();
+                        let stroke = egui::Stroke::new(
+                            0.8_f32,
+                            egui::Color32::from_rgba_unmultiplied(120, 230, 255, 150),
+                        );
+                        if cols > 1 && rows > 1 && screen.len() == cols * rows {
+                            for r in 0..rows {
+                                for c in 0..cols - 1 {
+                                    painter.line_segment(
+                                        [screen[r * cols + c], screen[r * cols + c + 1]],
+                                        stroke,
+                                    );
+                                }
+                            }
+                            for r in 0..rows - 1 {
+                                for c in 0..cols {
+                                    painter.line_segment(
+                                        [screen[r * cols + c], screen[(r + 1) * cols + c]],
+                                        stroke,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // Pins: mode edge pins + arbitrary pins.
+                    let pin_mode = effect.param_at(8, self.playhead).round() as i64;
+                    let mut pin_pts: Vec<(f64, f64)> = Vec::new();
+                    match pin_mode {
+                        1 => pin_pts.extend((0..=8).map(|i| (src_w * i as f64 / 8.0, 0.0))),
+                        2 => pin_pts.extend((0..=8).map(|i| (0.0, src_h * i as f64 / 8.0))),
+                        3 => pin_pts.extend((0..=8).map(|i| (src_w, src_h * i as f64 / 8.0))),
+                        4 => pin_pts.extend((0..=8).map(|i| (src_w * i as f64 / 8.0, src_h))),
+                        5 => pin_pts.extend([(0.0, 0.0), (src_w, 0.0), (src_w, src_h), (0.0, src_h)]),
+                        _ => {}
+                    }
+                    for pin in &effect.cloth_pins {
+                        pin_pts.push((pin[0] * src_w, pin[1] * src_h));
+                    }
+                    for (x, y) in pin_pts {
+                        let pos = local_to_screen(x, y);
+                        painter.circle_filled(pos, 5.0, egui::Color32::from_rgb(255, 90, 90));
+                        painter.circle_stroke(pos, 5.0, egui::Stroke::new(1.2_f32, egui::Color32::WHITE));
+                    }
+                }
             }
         }
 
@@ -368,7 +501,36 @@ impl App {
                     ((pos.x - origin.x) / scale) as f64,
                     ((pos.y - origin.y) / scale) as f64,
                 );
-                if let Some((lid, eid)) = self.eyedropper.take() {
+                if self.cloth_pin_mode {
+                    if let Some(layer_id) = self.selected_layer {
+                        let local = comp_to_layer_local(comp, layer_id, self.playhead, comp_pos);
+                        let (sw, sh) = comp.layer(layer_id)
+                            .and_then(|l| kasane_render::renderer::source_size(&self.editor.project, l))
+                            .unwrap_or((0.0, 0.0));
+                        if sw > 1.0 && sh > 1.0 {
+                            let pin = [
+                                (local[0] / sw).clamp(0.0, 1.0),
+                                (local[1] / sh).clamp(0.0, 1.0),
+                            ];
+                            let mut added = false;
+                            self.edit_layer(layer_id, |l| {
+                                if let Some(e) = l.effects.iter_mut()
+                                    .find(|e| e.enabled && e.kind == EffectKind::Cloth)
+                                {
+                                    e.cloth_pins.push(pin);
+                                    added = true;
+                                }
+                            });
+                            self.status = if added {
+                                format!("布ピン追加: ({:.2}, {:.2})", pin[0], pin[1])
+                            } else {
+                                "布エフェクトがありません（先にエフェクト「布シミュレーション」を追加）".into()
+                            };
+                        }
+                    } else {
+                        self.status = "布ピン: 先にレイヤーを選択してください".into();
+                    }
+                } else if let Some((lid, eid)) = self.eyedropper.take() {
                     if let Some(frame) = &self.last_frame {
                         let fx = (comp_pos.0 * self.preview_scale).round() as i64;
                         let fy = (comp_pos.1 * self.preview_scale).round() as i64;
@@ -426,6 +588,19 @@ impl App {
                     self.drag_mode = DragMode::ViewPan;
                 } else if self.tool == Tool::Camera {
                     self.drag_mode = DragMode::CameraPan;
+                } else if self.tool == Tool::RotoBrush {
+                    if let Some(layer_id) = self.selected_layer {
+                        let comp_pos = (
+                            ((pos.x - origin.x) / scale) as f64,
+                            ((pos.y - origin.y) / scale) as f64,
+                        );
+                        let local = comp_to_layer_local(comp, layer_id, self.playhead, comp_pos);
+                        self.drag_mode = DragMode::RotoPaint;
+                        self.drag_layer = Some(layer_id);
+                        self.roto_painting = Some(vec![local]);
+                    } else {
+                        self.status = "ロトブラシ: 先にレイヤーを選択してください".into();
+                    }
                 } else if self.tool == Tool::Select {
                     let locked = self
                         .selected_layer
@@ -583,14 +758,53 @@ impl App {
                         self.dirty = true;
                     }
                 }
+                DragMode::RotoPaint => {
+                    if let (Some(layer_id), Some(pos)) = (self.drag_layer, pointer) {
+                        let comp_pos = (
+                            ((pos.x - origin.x) / scale) as f64,
+                            ((pos.y - origin.y) / scale) as f64,
+                        );
+                        let local = comp_to_layer_local(comp, layer_id, self.playhead, comp_pos);
+                        if let Some(pts) = &mut self.roto_painting {
+                            let far = pts.last().map(|p| {
+                                (p[0] - local[0]).hypot(p[1] - local[1]) > 2.0
+                            }).unwrap_or(true);
+                            if far {
+                                pts.push(local);
+                            }
+                        }
+                    }
+                }
                 DragMode::None => {}
             }
         }
         if response.drag_stopped() {
+            if self.drag_mode == DragMode::RotoPaint {
+                if let (Some(layer_id), Some(pts)) = (self.drag_layer, self.roto_painting.take()) {
+                    if !pts.is_empty() {
+                        let frame = self.playhead.round();
+                        let radius = self.roto_brush_radius;
+                        let erase = self.roto_brush_erase;
+                        if let Some(comp_mut) = self.editor.project.comp_mut(self.comp_id) {
+                            if let Some(layer) = comp_mut.layer_mut(layer_id) {
+                                layer.roto.enabled = true;
+                                layer.roto.strokes.push(kasane_core::RotoStroke {
+                                    frame,
+                                    points: pts,
+                                    radius,
+                                    erase,
+                                    feather: radius * 0.25,
+                                });
+                            }
+                        }
+                        self.status = format!("ロトストロークを追加（{frame:.0}f）");
+                    }
+                }
+            }
             self.editor.end_transaction();
             let edited = matches!(
                 self.drag_mode,
-                DragMode::Move | DragMode::Scale | DragMode::ControlPoint | DragMode::CameraPan
+                DragMode::Move | DragMode::Scale | DragMode::ControlPoint | DragMode::CameraPan | DragMode::RotoPaint
             );
             self.drag_mode = DragMode::None;
             self.drag_layer = None;
@@ -1107,3 +1321,23 @@ pub fn point_in_quad(p: (f64, f64), quad: &[(f64, f64); 4]) -> bool {
     true
 }
 
+
+
+/// Comp-space point -> layer-local coordinates via the inverse
+/// world basis (exact for 2D layers, approximate under a camera).
+fn comp_to_layer_local(comp: &Composition, layer_id: Id, t: f64, comp_pos: (f64, f64)) -> [f64; 2] {
+    let world = comp.world_matrix(layer_id, t);
+    let origin = world.origin();
+    let bx = world.basis_x();
+    let by = world.basis_y();
+    let det = bx.x * by.y - by.x * bx.y;
+    let (dx, dy) = (comp_pos.0 - origin.x, comp_pos.1 - origin.y);
+    if det.abs() > 1e-9 {
+        [
+            (by.y * dx - by.x * dy) / det,
+            (-bx.y * dx + bx.x * dy) / det,
+        ]
+    } else {
+        [dx, dy]
+    }
+}
