@@ -608,6 +608,14 @@ impl App {
                         self.edit_layer(layer_id, |l| l.repeater.array_scale.set_value_at(t, sc));
                     }
                 });
+                let mut phase = r.array_phase.eval(t);
+                ui.horizontal(|ui| {
+                    ui.label("布の位相ずれ");
+                    if ui.add(egui::DragValue::new(&mut phase).range(-600.0..=600.0).speed(0.2).suffix(" f/枚")).changed() {
+                        self.edit_layer(layer_id, |l| l.repeater.array_phase.set_value_at(t, phase));
+                    }
+                    ui.label(egui::RichText::new("複製ごとに布のうねりをずらす").small().color(TEXT_DIM));
+                });
                 ui.label(egui::RichText::new("例: 個数3・オフセットZ 160pxでポスターが奥に3枚並びます。キーフレームはタイムラインの「3D配列」で").small().color(TEXT_DIM));
             }
             if r.mode != RepeaterMode::Array3d {
@@ -1016,6 +1024,8 @@ impl App {
         });
 
         self.masks_inspector(ui, layer);
+        self.roto_slowmo_inspector(ui, comp, layer);
+        self.cloth_inspector(ui, layer);
         self.effects_inspector(ui, layer);
     }
 
@@ -1309,9 +1319,253 @@ impl App {
         self.dirty = true;
     }
 
+    /// v0.8: roto brush, slow-motion interpolation and plate
+    /// compositing helpers (freeze plate / plate alignment).
+    fn roto_slowmo_inspector(&mut self, ui: &mut egui::Ui, comp: &Composition, layer: &Layer) {
+        let layer_id = layer.id;
+        ui.collapsing("ロトブラシ / スローモーション / プレート", |ui| {
+            ui.horizontal(|ui| {
+                let mut enabled = layer.roto.enabled;
+                if ui.checkbox(&mut enabled, "ロトマット有効").changed() {
+                    self.edit_layer(layer_id, |l| l.roto.enabled = enabled);
+                }
+                if ui.selectable_label(self.tool == Tool::RotoBrush, "ブラシツール (B)").clicked() {
+                    self.tool = Tool::RotoBrush;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.roto_brush_radius).range(2.0..=300.0).prefix("半径 "));
+                ui.checkbox(&mut self.roto_brush_erase, "消しゴム");
+            });
+            ui.horizontal(|ui| {
+                if ui.button("前フレームから伝播").on_hover_text("直前のロトキーフレームのストロークを現在フレームへ複製して修正できます").clicked() {
+                    let frame = self.playhead.round();
+                    let mut count = 0;
+                    self.checkpoint();
+                    if let Some(c) = self.editor.project.comp_mut(self.comp_id) {
+                        if let Some(l) = c.layer_mut(layer_id) {
+                            count = l.roto.propagate_to(frame);
+                            if count > 0 { l.roto.enabled = true; }
+                        }
+                    }
+                    self.status = if count > 0 {
+                        format!("ロトを{frame:.0}fへ伝播（{count}ストローク）")
+                    } else {
+                        "伝播元のロトキーフレームがありません".into()
+                    };
+                    self.mark_dirty();
+                }
+                if ui.button("現在フレームのストローク削除").clicked() {
+                    let frame = self.playhead.round();
+                    self.edit_layer(layer_id, |l| {
+                        l.roto.strokes.retain(|st| (st.frame - frame).abs() > 0.5);
+                    });
+                }
+            });
+            let kf = layer.roto.keyframe_frames();
+            if !kf.is_empty() {
+                let frames: Vec<String> = kf.iter().map(|f| format!("{f:.0}f")).collect();
+                ui.label(format!("ロトキー: {}", frames.join(" / ")));
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("スローモーション補間");
+                egui::ComboBox::from_id_salt("slowmo")
+                    .selected_text(layer.slowmo.label())
+                    .show_ui(ui, |ui| {
+                        for mode in kasane_core::SlowMoMode::ALL {
+                            if ui.selectable_label(layer.slowmo == mode, mode.label()).clicked() {
+                                self.edit_layer(layer_id, |l| l.slowmo = mode);
+                            }
+                        }
+                    });
+            });
+            ui.label("タイムリマップで遅くした動画レイヤーの中間フレームを生成します（オプティカルフローは簡易ブロックマッチング）");
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("背景プレート生成").on_hover_text("現在フレームを静止画素材化して最背面レイヤーにします").clicked() {
+                    self.make_freeze_plate(layer_id);
+                }
+                if ui.button("プレート位置合わせ").on_hover_text("最背面レイヤーとの平行移動量を推定してこのレイヤーを合わせます").clicked() {
+                    self.align_plate(layer_id);
+                }
+            });
+            let _ = comp;
+        });
+    }
+
+
+    /// v0.9: cloth simulation helpers (pin placement mode,
+    /// wireframe toggle, arbitrary pin list). Parameters
+    /// themselves live in the effect controls below.
+    fn cloth_inspector(&mut self, ui: &mut egui::Ui, layer: &Layer) {
+        let layer_id = layer.id;
+        let cloth = layer.effects.iter()
+            .find(|e| e.enabled && e.kind == EffectKind::Cloth)
+            .cloned();
+        ui.collapsing("布シミュレーション", |ui| {
+            if cloth.is_none() {
+                ui.label("エフェクト「布シミュレーション」を追加すると、レイヤーが布のようにうねります。風・重力・硬さは下のエフェクト欄でキーフレームできます。");
+                if ui.button("布シミュレーションを追加").clicked() {
+                    let id = self.editor.project.alloc_id();
+                    self.edit_layer(layer_id, |l| {
+                        l.effects.push(Effect::new(id, EffectKind::Cloth));
+                    });
+                    self.show_cloth_wire = true;
+                }
+                return;
+            }
+            let cloth = cloth.unwrap();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_cloth_wire, "ワイヤーフレーム表示");
+                if ui.selectable_label(self.cloth_pin_mode, "ピン追加モード")
+                    .on_hover_text("ONの間、コンポビューをクリックした位置に布ピンを追加します")
+                    .clicked()
+                {
+                    self.cloth_pin_mode = !self.cloth_pin_mode;
+                }
+            });
+            ui.label("ピン留め（上端/左端など）とピン解除フレームはエフェクト欄のパラメータです。任意ピンは下の一覧で管理します。");
+            let mut delete_idx: Option<usize> = None;
+            for (i, pin) in cloth.cloth_pins.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("ピン{}: ({:.2}, {:.2})", i + 1, pin[0], pin[1]));
+                    if ui.small_button("削除").clicked() {
+                        delete_idx = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = delete_idx {
+                self.edit_layer(layer_id, |l| {
+                    if let Some(e) = l.effects.iter_mut()
+                        .find(|e| e.enabled && e.kind == EffectKind::Cloth)
+                    {
+                        if i < e.cloth_pins.len() {
+                            e.cloth_pins.remove(i);
+                        }
+                    }
+                });
+            }
+            if !cloth.cloth_pins.is_empty() && ui.button("任意ピンを全削除").clicked() {
+                self.edit_layer(layer_id, |l| {
+                    if let Some(e) = l.effects.iter_mut()
+                        .find(|e| e.enabled && e.kind == EffectKind::Cloth)
+                    {
+                        e.cloth_pins.clear();
+                    }
+                });
+            }
+        });
+    }
+
+    fn make_freeze_plate(&mut self, layer_id: Id) {
+        let Some(comp) = self.comp() else { return };
+        let Some(layer) = comp.layer(layer_id).cloned() else { return };
+        let asset_id = match &layer.kind {
+            LayerKind::Video { asset, .. } | LayerKind::Image { asset } => *asset,
+            _ => {
+                self.status = "背景プレートは動画/画像レイヤーで使えます".into();
+                return;
+            }
+        };
+        let Some(asset) = self.editor.project.asset(asset_id).cloned() else { return };
+        let Some(tools) = self.tools.clone() else {
+            self.status = "背景プレート生成にはFFmpegが必要です".into();
+            return;
+        };
+        let sec = layer.source_frame_at(self.playhead) / comp.fps.max(1.0);
+        let dir = self.project_path.as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::temp_dir().join("kasane-plates"));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join(format!("plate-{}-{:.0}f.png", layer.name.replace(['/', '\\', ' '], "_"), self.playhead));
+        match kasane_media::provider::freeze_frame_to_png(&tools, std::path::Path::new(&asset.path), sec, &out) {
+            Ok(()) => {
+                self.checkpoint();
+                let imported = kasane_media::tools::probe_media(&tools, &out).map(|info| {
+                    let id = self.editor.project.alloc_id();
+                    self.editor.project.assets.push(Asset {
+                        id,
+                        name: out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "背景プレート".into()),
+                        path: out.to_string_lossy().to_string(),
+                        kind: info.kind,
+                        width: info.width,
+                        height: info.height,
+                        duration_sec: info.duration_sec,
+                        fps: info.fps,
+                        has_audio: info.has_audio,
+                    });
+                    id
+                }).map_err(|e| e.to_string());
+                match imported {
+                    Ok(new_asset) => {
+                        let mut plate = Layer::new(0, format!("背景プレート {:.0}f", self.playhead), LayerKind::Image { asset: new_asset }, &comp);
+                        plate.transform = layer.transform.clone();
+                        plate.in_frame = comp.layers.iter().map(|l| l.in_frame).fold(f64::MAX, f64::min).min(0.0);
+                        plate.out_frame = comp.duration_frames as f64;
+                        let id = self.editor.add_layer(self.comp_id, plate);
+                        // Move to back (index 0 = front in this
+                        // editor? layers render back-to-front from
+                        // the end; verify by moving to last).
+                        if let Some(c) = self.editor.project.comp_mut(self.comp_id) {
+                            if let Some(pos) = c.layers.iter().position(|l| l.id == id) {
+                                let l = c.layers.remove(pos);
+                                c.layers.push(l);
+                            }
+                        }
+                        self.selected_layer = Some(id);
+                        self.status = format!("背景プレートを生成: {}", out.display());
+                    }
+                    Err(e) => self.status = format!("プレート取り込み失敗: {e}"),
+                }
+                self.mark_dirty();
+            }
+            Err(e) => self.status = format!("背景プレート生成失敗: {e}"),
+        }
+    }
+
+    fn align_plate(&mut self, layer_id: Id) {
+        let Some(comp) = self.comp() else { return };
+        // Reference = backmost visual layer other than this one.
+        let Some(reference) = comp.layers.iter().rev().find(|l| l.id != layer_id && l.kind.is_visual() && l.visible).cloned() else {
+            self.status = "位置合わせの基準レイヤーがありません".into();
+            return;
+        };
+        let Some(layer) = comp.layer(layer_id).cloned() else { return };
+        let project = self.editor.project.clone();
+        let t = self.playhead;
+        let a = self.provider.layer_frame(&project, &comp, &reference, t);
+        let b = self.provider.layer_frame(&project, &comp, &layer, t);
+        let (Some(a), Some(b)) = (a, b) else {
+            self.status = "プレートのフレームを取得できません".into();
+            return;
+        };
+        let (dx, dy, score) = kasane_media::interp::estimate_translation(&a, &b);
+        if score < 0.3 {
+            self.status = format!("位置合わせ: 信頼度が低く中止（score {score:.2}）");
+            return;
+        }
+        self.checkpoint();
+        if let Some(c) = self.editor.project.comp_mut(self.comp_id) {
+            if let Some(l) = c.layer_mut(layer_id) {
+                for (axis, d) in [(0usize, dx), (1usize, dy)] {
+                    let cur = l.transform.position[axis].eval(t);
+                    l.transform.position[axis].set_value_at(t, cur + d);
+                }
+            }
+        }
+        self.status = format!("プレート位置合わせ: dx {dx:.1} dy {dy:.1}（score {score:.2}）");
+        self.mark_dirty();
+    }
+
     fn masks_inspector(&mut self, ui: &mut egui::Ui, layer: &Layer) {
         let layer_id = layer.id;
         ui.collapsing(format!("マスク（{}）", layer.masks.len()), |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.onion_skin, "オニオンスキン")
+                    .on_hover_text("前後フレームのマスク輪郭を赤（過去）/緑（未来）で重ねて表示");
+                ui.add(egui::DragValue::new(&mut self.onion_range).range(1..=30).prefix("±").suffix("f"));
+            });
             ui.horizontal(|ui| {
                 if ui.button("＋矩形").clicked() {
                     self.add_mask(layer_id, "rect");
@@ -1373,6 +1627,43 @@ impl App {
                         }
                     });
                 }
+                ui.horizontal(|ui| {
+                    let mut expansion = mask.expansion;
+                    if ui
+                        .add(egui::DragValue::new(&mut expansion).range(-100.0..=100.0).speed(0.5).prefix("拡張/収縮 "))
+                        .changed()
+                    {
+                        let mid = mask.id;
+                        self.edit_layer(layer_id, |l| {
+                            if let Some(m) = l.masks.iter_mut().find(|m| m.id == mid) {
+                                m.expansion = expansion;
+                            }
+                        });
+                    }
+                    if ui.button("現在フレームにキー").on_hover_text("現在の形状をマスクキーフレームとして記録（頂点数が違っても補間されます）").clicked() {
+                        let mid = mask.id;
+                        let frame = self.playhead.round();
+                        self.edit_layer(layer_id, |l| {
+                            if let Some(m) = l.masks.iter_mut().find(|m| m.id == mid) {
+                                m.set_keyframe(frame);
+                            }
+                        });
+                        self.status = format!("マスクキーフレームを{frame:.0}fに記録");
+                    }
+                    if ui.button("キー削除").clicked() {
+                        let mid = mask.id;
+                        let frame = self.playhead.round();
+                        self.edit_layer(layer_id, |l| {
+                            if let Some(m) = l.masks.iter_mut().find(|m| m.id == mid) {
+                                m.remove_keyframe(frame);
+                            }
+                        });
+                    }
+                });
+                if !mask.keyframes.is_empty() {
+                    let frames: Vec<String> = mask.keyframes.iter().map(|k| format!("{:.0}f", k.frame)).collect();
+                    ui.label(format!("キー: {}", frames.join(" / ")));
+                }
                 match &mask.shape {
                     MaskShape::Rect { x, y, w, h } | MaskShape::Ellipse { x, y, w, h } => {
                         let (mut x, mut y, mut w, mut h) = (*x, *y, *w, *h);
@@ -1415,11 +1706,25 @@ impl App {
                         ui.label(format!("ベジェ頂点 {}個（数値編集）", points.len()));
                         for (i, (p, _, _)) in points.iter().enumerate() {
                             let (mut x, mut y) = (p[0], p[1]);
+                            let mut vfeather = mask.vertex_feathers.get(i).copied().unwrap_or(mask.feather);
                             ui.horizontal(|ui| {
                                 ui.label(format!("頂点{}", i + 1));
                                 let changed =
                                     ui.add(egui::DragValue::new(&mut x).speed(2.0)).changed()
                                         | ui.add(egui::DragValue::new(&mut y).speed(2.0)).changed();
+                                if ui.add(egui::DragValue::new(&mut vfeather).range(0.0..=200.0).prefix("フェザー ")).changed() {
+                                    let mid = mask.id;
+                                    let base = mask.feather;
+                                    let n = points.len();
+                                    self.edit_layer(layer_id, |l| {
+                                        if let Some(m) = l.masks.iter_mut().find(|m| m.id == mid) {
+                                            if m.vertex_feathers.len() != n {
+                                                m.vertex_feathers = vec![base; n];
+                                            }
+                                            m.vertex_feathers[i] = vfeather;
+                                        }
+                                    });
+                                }
                                 if changed {
                                     let mid = mask.id;
                                     self.edit_layer(layer_id, |l| {
@@ -1480,6 +1785,7 @@ impl App {
                     mode: MaskMode::Add,
                     shape,
                     feather: 0.0,
+                                        expansion: 0.0, keyframes: Vec::new(), vertex_feathers: Vec::new(),
                     enabled: true,
                 });
             }
