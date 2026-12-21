@@ -351,8 +351,8 @@ fn finish_mesh(raw: RawMesh, warnings: &mut Vec<String>) -> Option<ModelMesh> {
     }
     Some(ModelMesh {
         name: raw.name,
-        vertices,
-        indices,
+        vertices: vertices.into(),
+        indices: indices.into(),
         material: raw.material,
         node: raw.node,
         skin: raw.skin,
@@ -405,7 +405,7 @@ fn finalize(scene: &mut ModelScene) -> Result<(), String> {
                     .collect(),
             )
         });
-        for v in &mesh.vertices {
+        for v in mesh.vertices.iter() {
             let p = match &joint_mats {
                 Some(jm) if v.weights.iter().sum::<f32>() > 1e-6 => {
                     let mut acc = [0.0f32; 3];
@@ -1402,7 +1402,7 @@ fn load_obj(path: &Path) -> Result<ModelScene, String> {
                 colors,
                 joints: Vec::new(),
                 weights: Vec::new(),
-                indices: mesh.indices.clone(),
+                indices: mesh.indices.to_vec(),
                 material,
                 node: 0,
                 skin: None,

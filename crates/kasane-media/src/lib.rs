@@ -12,6 +12,7 @@ pub mod demo_v07;
 pub mod demo_v08;
 pub mod demo_v09;
 pub mod demo_v10;
+pub mod demo_v11;
 pub mod export;
 pub mod footage;
 pub mod interp;
