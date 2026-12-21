@@ -491,7 +491,7 @@ pub fn render_model(
         let skin = mesh.skin.and_then(|s| skin_mats.get(s));
         // Transform vertices once per mesh.
         let mut vary: Vec<Vary> = Vec::with_capacity(mesh.vertices.len());
-        for v in &mesh.vertices {
+        for v in mesh.vertices.iter() {
             let weight_sum: f32 = v.weights.iter().sum();
             let (pos, normal) = if let (Some(skin), true) = (skin, weight_sum > 1e-6) {
                 let mut p = [0.0f64; 3];
@@ -1009,8 +1009,8 @@ mod tests {
         let mut scene = ModelScene {
             meshes: vec![ModelMesh {
                 name: "cube".into(),
-                vertices,
-                indices,
+                vertices: vertices.into(),
+                indices: indices.into(),
                 material: 0,
                 node: 0,
                 skin: None,

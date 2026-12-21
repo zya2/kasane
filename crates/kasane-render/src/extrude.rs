@@ -1,18 +1,40 @@
-//! True 3D extrusion of a flat layer's alpha silhouette
-//! (extruded logo): marching-squares-style grid meshing.
+//! True 3D extrusion of a flat layer: text / shape / image /
+//! video given thickness (押し出し).
 //!
-//! The source alpha is sampled on a cell grid; filled cells
-//! become front cap quads (UV-mapped to the artwork), side
-//! walls where a neighbour cell is empty, and a back cap.
-//! Holes (the inside of 「あ」/ "O") and self-intersecting
-//! contours need no special handling: empty cells simply have
-//! no geometry and their walls face inward. The bevel is a
-//! stack of eroded-mask slabs stepping from the shrunken front
-//! face out to the full silhouette.
+//! Two geometry paths:
+//!
+//! - **Alpha silhouette** (cut-out artwork): marching-squares
+//!   style grid meshing. The source alpha is sampled on a cell
+//!   grid; filled cells become front cap quads (UV-mapped to
+//!   the artwork), side walls where a neighbour cell is empty,
+//!   and a back cap. Holes (the inside of 「あ」/ "O") and
+//!   self-intersecting contours need no special handling: empty
+//!   cells simply have no geometry and their walls face inward.
+//!   The bevel is a stack of eroded-mask slabs stepping from
+//!   the shrunken front face out to the full silhouette.
+//! - **Opaque slab** (photo / video card, v0.11): when every
+//!   source pixel is opaque the silhouette is the full
+//!   rectangle, so the mesh is a handful of quads (front,
+//!   bevel ring, four side walls, back) instead of a grid.
+//!
+//! Face colouring (v0.11): the front can carry the source
+//! artwork itself (`front_texture`, metallic / roughness /
+//! environment reflection still apply on top), the side walls
+//! can stretch the artwork's edge pixels along the depth
+//! (`ExtrudeSideMode::EdgeStretch`, the cut edge of a thick
+//! card), and the back cap can show the artwork mirrored so
+//! it reads correctly from behind (`ExtrudeBackMode::Source`).
+//! Defaults keep the pre-v0.11 material-colour look.
 //!
 //! Coordinates are layer-local source px: x right, y down,
 //! front face at z = -bevel, silhouette plane z = 0, back at
 //! z = +depth (away from the default camera).
+//!
+//! Geometry is cached by (alpha-mask hash, evaluated params):
+//! a playing video whose alpha shape is unchanged reuses the
+//! mesh and only re-uploads the front texture, and a video
+//! whose alpha changes every frame rebuilds only the mesh
+//! (vertices are Arc-shared between scene assemblies).
 
 use crate::frame::Frame;
 use kasane_core::*;
@@ -35,10 +57,43 @@ fn material(m: &ExtrudeMaterial, name: &str) -> ModelMaterial {
     }
 }
 
+/// Material slots: 0 front, 1 bevel, 2 side, 3 back.
+/// Returns (materials, needs_source_texture).
+fn materials(data: &ExtrusionData) -> (Vec<ModelMaterial>, bool) {
+    let mut front = material(&data.front, "front");
+    if data.front_texture {
+        front.base_texture = Some(0);
+        front.base_color = [1.0, 1.0, 1.0, 1.0];
+    }
+    let mut side = material(&data.side, "side");
+    if data.side_mode == ExtrudeSideMode::EdgeStretch {
+        side.base_texture = Some(0);
+        side.base_color = [1.0, 1.0, 1.0, 1.0];
+    }
+    let mut back = match data.back_mode {
+        // Pre-v0.11: back cap in the side material colour.
+        ExtrudeBackMode::SideMaterial => material(&data.side, "back"),
+        ExtrudeBackMode::FrontMaterial => material(&data.front, "back"),
+        ExtrudeBackMode::Source => {
+            // Same picture as the front, shaded like the front.
+            let mut m = material(&data.front, "back");
+            m.base_texture = Some(0);
+            m.base_color = [1.0, 1.0, 1.0, 1.0];
+            m
+        }
+    };
+    back.name = "back".into();
+    let needs_texture = data.front_texture
+        || data.side_mode == ExtrudeSideMode::EdgeStretch
+        || data.back_mode == ExtrudeBackMode::Source;
+    (
+        vec![front, material(&data.bevel_material, "bevel"), side, back],
+        needs_texture,
+    )
+}
+
 struct MeshBuilder {
     vertices: Vec<ModelVertex>,
-    indices: Vec<u32>,
-    /// (material index, index range) collected per material.
     by_material: HashMap<usize, Vec<u32>>,
 }
 
@@ -46,13 +101,12 @@ impl MeshBuilder {
     fn new() -> Self {
         MeshBuilder {
             vertices: Vec::new(),
-            indices: Vec::new(),
             by_material: HashMap::new(),
         }
     }
 
-    /// One quad (two triangles). Corners in order; normal is
-    /// computed from the winding. UVs are source-normalised.
+    /// One quad (two triangles). Corners in order; UVs are
+    /// source-normalised.
     fn quad(
         &mut self,
         mat: usize,
@@ -73,25 +127,7 @@ impl MeshBuilder {
         self.by_material.entry(mat).or_default().extend(tris);
     }
 
-    fn finish(self, materials: Vec<ModelMaterial>, textures: Vec<ModelTexture>) -> ModelScene {
-        let mut meshes = Vec::new();
-        // Deterministic material order: front, bevel, side, back.
-        let mut mats: Vec<usize> = self.by_material.keys().copied().collect();
-        mats.sort_unstable();
-        for mat in mats {
-            let indices = self.by_material.get(&mat).cloned().unwrap_or_default();
-            if indices.is_empty() {
-                continue;
-            }
-            meshes.push(ModelMesh {
-                name: format!("extrude-{mat}"),
-                vertices: self.vertices.clone(),
-                indices,
-                material: mat,
-                node: 0,
-                skin: None,
-            });
-        }
+    fn finish(self) -> (Vec<ModelMesh>, [f32; 3], [f32; 3]) {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for v in &self.vertices {
             for i in 0..3 {
@@ -103,15 +139,37 @@ impl MeshBuilder {
             lo = [0.0; 3];
             hi = [0.0; 3];
         }
-        ModelScene {
-            meshes,
-            materials,
-            textures,
-            nodes: vec![ModelNode::default()],
-            bounds_min: lo,
-            bounds_max: hi,
-            ..Default::default()
+        // Deterministic material order: front, bevel, side, back.
+        // Each mesh carries only the vertices it references
+        // (remapped), Arc-shared for cheap scene re-assembly.
+        let mut mats: Vec<usize> = self.by_material.keys().copied().collect();
+        mats.sort_unstable();
+        let mut meshes = Vec::new();
+        for mat in mats {
+            let indices = &self.by_material[&mat];
+            if indices.is_empty() {
+                continue;
+            }
+            let mut remap = vec![u32::MAX; self.vertices.len()];
+            let mut verts: Vec<ModelVertex> = Vec::new();
+            let mut idx: Vec<u32> = Vec::with_capacity(indices.len());
+            for &i in indices {
+                if remap[i as usize] == u32::MAX {
+                    remap[i as usize] = verts.len() as u32;
+                    verts.push(self.vertices[i as usize]);
+                }
+                idx.push(remap[i as usize]);
+            }
+            meshes.push(ModelMesh {
+                name: format!("extrude-{mat}"),
+                vertices: verts.into(),
+                indices: idx.into(),
+                material: mat,
+                node: 0,
+                skin: None,
+            });
         }
+        (meshes, lo, hi)
     }
 }
 
@@ -137,26 +195,36 @@ fn erode(mask: &[bool], gw: usize, gh: usize, steps: usize) -> Vec<bool> {
     cur
 }
 
-/// Build the extruded scene for a source frame at time `t`
-/// (depth/bevel evaluated from their Properties).
-pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> ModelScene {
-    let depth = data.depth.eval(t).clamp(0.0, 4000.0) as f32;
-    let bevel = data.bevel.eval(t).clamp(0.0, 400.0) as f32;
+/// The alpha silhouette of a source frame: either fully
+/// opaque (rectangular slab fast path) or a cell mask.
+struct Silhouette {
+    opaque: bool,
+    mask: Vec<bool>,
+    gw: usize,
+    gh: usize,
+    cell: f64,
+}
+
+fn silhouette(src: &Frame, data: &ExtrusionData, opaque: bool) -> Silhouette {
     let cell = if data.detail.is_finite() {
         data.detail.clamp(1.0, 32.0)
     } else {
         3.0
     };
+    // Cap grid resolution so a 4K logo stays tractable.
+    let cell = cell
+        .max(src.width as f64 / 480.0)
+        .max(src.height as f64 / 480.0);
+    if opaque {
+        return Silhouette { opaque: true, mask: Vec::new(), gw: 0, gh: 0, cell };
+    }
     let threshold = if data.threshold.is_finite() {
         data.threshold.clamp(0.01, 0.99) as f32
     } else {
         0.5
     };
-    let (sw, sh) = (src.width as f64, src.height as f64);
-    // Cap grid resolution so a 4K logo stays tractable.
-    let cell = cell.max(sw / 480.0).max(sh / 480.0);
-    let gw = ((sw / cell).ceil() as usize).max(1);
-    let gh = ((sh / cell).ceil() as usize).max(1);
+    let gw = ((src.width as f64 / cell).ceil() as usize).max(1);
+    let gh = ((src.height as f64 / cell).ceil() as usize).max(1);
     let mut mask = vec![false; gw * gh];
     for gy in 0..gh {
         for gx in 0..gw {
@@ -166,31 +234,214 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
             mask[gy * gw + gx] = src.sample(x, y)[3] >= threshold;
         }
     }
+    Silhouette { opaque: false, mask, gw, gh, cell }
+}
 
-    // Materials: 0 front, 1 bevel, 2 side, 3 back (side colour).
-    let mut front_mat = material(&data.front, "front");
-    let mut textures = Vec::new();
-    if data.front_texture {
-        front_mat.base_texture = Some(0);
-        front_mat.base_color = [1.0, 1.0, 1.0, 1.0];
-        textures.push(ModelTexture {
-            width: src.width,
-            height: src.height,
-            rgba: src.to_rgba8(),
-        });
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
     }
-    let materials = vec![
-        front_mat,
-        material(&data.bevel_material, "bevel"),
-        material(&data.side, "side"),
-        material(&data.side, "back"),
-    ];
+    h
+}
 
+fn silhouette_hash(src: &Frame, sil: &Silhouette) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv(h, &src.width.to_le_bytes());
+    h = fnv(h, &src.height.to_le_bytes());
+    h = fnv(h, &[sil.opaque as u8]);
+    if !sil.opaque {
+        // Pack mask bits.
+        let mut byte = 0u8;
+        for (i, &filled) in sil.mask.iter().enumerate() {
+            if filled {
+                byte |= 1 << (i % 8);
+            }
+            if i % 8 == 7 {
+                h = fnv(h, &[byte]);
+                byte = 0;
+            }
+        }
+        h = fnv(h, &[byte]);
+    }
+    h
+}
+
+struct Geometry {
+    meshes: Vec<ModelMesh>,
+    materials: Vec<ModelMaterial>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    needs_texture: bool,
+}
+
+fn build_geometry(src: &Frame, sil: &Silhouette, data: &ExtrusionData, t: f64) -> Geometry {
+    let depth = data.depth.eval(t).clamp(0.0, 4000.0) as f32;
+    let bevel = data.bevel.eval(t).clamp(0.0, 400.0) as f32;
+    let (sw, sh) = (src.width as f32, src.height as f32);
+    let (mats, needs_texture) = materials(data);
     let mut b = MeshBuilder::new();
-    let cell_f = cell as f32;
-    let uv = |x: f32, y: f32| [x / sw as f32, y / sh as f32];
+    let uv = |x: f32, y: f32| [x / sw, y / sh];
+    let edge_stretch = data.side_mode == ExtrudeSideMode::EdgeStretch;
+
+    if sil.opaque {
+        // ---- Rectangular slab (photo / video card) ----
+        let inset = if bevel > 0.5 {
+            bevel.min(sw * 0.45).min(sh * 0.45)
+        } else {
+            0.0
+        };
+        let front_z = if inset > 0.0 { -bevel } else { 0.0 };
+        // Front cap (inset by the bevel, picture cropped to it).
+        b.quad(
+            0,
+            [
+                [inset, inset, front_z],
+                [sw - inset, inset, front_z],
+                [sw - inset, sh - inset, front_z],
+                [inset, sh - inset, front_z],
+            ],
+            [
+                uv(inset, inset),
+                uv(sw - inset, inset),
+                uv(sw - inset, sh - inset),
+                uv(inset, sh - inset),
+            ],
+            [0.0, 0.0, -1.0],
+        );
+        // Bevel rings: stacked inset rectangles stepping out
+        // to the full silhouette at z = 0.
+        if inset > 0.0 {
+            let segments = data.bevel_segments.clamp(1, 8) as usize;
+            let ring = |b: &mut MeshBuilder, ia: f32, za: f32, ib: f32, zb: f32| {
+                let n = |nx: f32, ny: f32| {
+                    let v = [nx, ny, -(ia - ib).abs().max(0.001)];
+                    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+                    [v[0] / l, v[1] / l, v[2] / l]
+                };
+                let dz = (zb - za).abs();
+                // Left / right / top / bottom chamfer quads.
+                b.quad(
+                    1,
+                    [[ia, ia, za], [ib, ib, zb], [ib, sh - ib, zb], [ia, sh - ia, za]],
+                    [uv(ia, ia), uv(ib, ib), uv(ib, sh - ib), uv(ia, sh - ia)],
+                    n(-dz, 0.0),
+                );
+                b.quad(
+                    1,
+                    [
+                        [sw - ia, ia, za],
+                        [sw - ia, sh - ia, za],
+                        [sw - ib, sh - ib, zb],
+                        [sw - ib, ib, zb],
+                    ],
+                    [
+                        uv(sw - ia, ia),
+                        uv(sw - ia, sh - ia),
+                        uv(sw - ib, sh - ib),
+                        uv(sw - ib, ib),
+                    ],
+                    n(dz, 0.0),
+                );
+                b.quad(
+                    1,
+                    [[ia, ia, za], [sw - ia, ia, za], [sw - ib, ib, zb], [ib, ib, zb]],
+                    [uv(ia, ia), uv(sw - ia, ia), uv(sw - ib, ib), uv(ib, ib)],
+                    n(0.0, -dz),
+                );
+                b.quad(
+                    1,
+                    [
+                        [ia, sh - ia, za],
+                        [ib, sh - ib, zb],
+                        [sw - ib, sh - ib, zb],
+                        [sw - ia, sh - ia, za],
+                    ],
+                    [
+                        uv(ia, sh - ia),
+                        uv(ib, sh - ib),
+                        uv(sw - ib, sh - ib),
+                        uv(sw - ia, sh - ia),
+                    ],
+                    n(0.0, dz),
+                );
+            };
+            for i in 0..segments {
+                let ia = inset * (segments - i) as f32 / segments as f32;
+                let ib = inset * (segments - i - 1) as f32 / segments as f32;
+                let za = -bevel + bevel * i as f32 / segments as f32;
+                let zb = -bevel + bevel * (i + 1) as f32 / segments as f32;
+                ring(&mut b, ia, za, ib, zb);
+            }
+        }
+        // Side walls. Edge-stretch UVs sit half a pixel inside
+        // the picture so bilinear sampling (which wraps) never
+        // bleeds the opposite edge in.
+        if depth > 0.5 {
+            let e = if edge_stretch { 0.5 } else { 0.0 };
+            b.quad(
+                2,
+                [[0.0, 0.0, 0.0], [0.0, sh, 0.0], [0.0, sh, depth], [0.0, 0.0, depth]],
+                [uv(e, e), uv(e, sh - e), uv(e, sh - e), uv(e, e)],
+                [-1.0, 0.0, 0.0],
+            );
+            b.quad(
+                2,
+                [[sw, 0.0, depth], [sw, sh, depth], [sw, sh, 0.0], [sw, 0.0, 0.0]],
+                [uv(sw - e, e), uv(sw - e, sh - e), uv(sw - e, sh - e), uv(sw - e, e)],
+                [1.0, 0.0, 0.0],
+            );
+            b.quad(
+                2,
+                [[0.0, 0.0, depth], [sw, 0.0, depth], [sw, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                [uv(e, e), uv(sw - e, e), uv(sw - e, e), uv(e, e)],
+                [0.0, -1.0, 0.0],
+            );
+            b.quad(
+                2,
+                [[0.0, sh, 0.0], [sw, sh, 0.0], [sw, sh, depth], [0.0, sh, depth]],
+                [uv(e, sh - e), uv(sw - e, sh - e), uv(sw - e, sh - e), uv(e, sh - e)],
+                [0.0, 1.0, 0.0],
+            );
+        }
+        // Back cap, UV mirrored so the artwork reads correctly
+        // from behind in Source back mode.
+        b.quad(
+            3,
+            [[sw, 0.0, depth], [0.0, 0.0, depth], [0.0, sh, depth], [sw, sh, depth]],
+            [uv(0.0, 0.0), uv(sw, 0.0), uv(sw, sh), uv(0.0, sh)],
+            [0.0, 0.0, 1.0],
+        );
+        let (meshes, lo, hi) = b.finish();
+        return Geometry {
+            meshes,
+            materials: mats,
+            bounds_min: lo,
+            bounds_max: hi,
+            needs_texture,
+        };
+    }
+
+    // ---- Alpha-silhouette grid mesh ----
+    let (gw, gh, mask) = (sil.gw, sil.gh, &sil.mask);
+    let cell_f = sil.cell as f32;
+    // Edge-stretch side UVs are inset into the filled cell so
+    // they sample the artwork's edge pixels, not the
+    // transparent neighbour (which would darken the wall).
+    let inset = if edge_stretch {
+        (cell_f * 0.5).min(2.0)
+    } else {
+        0.0
+    };
     // Slab helper: side walls of `slab_mask` between z0..z1.
-    let mut slab_walls = |b: &mut MeshBuilder, slab: &[bool], z0: f32, z1: f32, mat: usize| {
+    // `uv_inset` > 0 only for the main side walls in
+    // edge-stretch mode; bevel walls keep boundary UVs.
+    let slab_walls = |b: &mut MeshBuilder,
+                      slab: &[bool],
+                      z0: f32,
+                      z1: f32,
+                      mat: usize,
+                      uv_inset: f32| {
         for gy in 0..gh {
             for gx in 0..gw {
                 if !slab[gy * gw + gx] {
@@ -205,12 +456,18 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
                         && (y as usize) < gh
                         && slab[y as usize * gw + x as usize]
                 };
+                let i = uv_inset;
                 // Left wall (neighbour empty): faces -x.
                 if !filled(gx as i64 - 1, gy as i64) {
                     b.quad(
                         mat,
                         [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]],
-                        [uv(x0, y0), uv(x0, y1), uv(x0, y1), uv(x0, y0)],
+                        [
+                            uv(x0 + i, y0 + i),
+                            uv(x0 + i, y1 - i),
+                            uv(x0 + i, y1 - i),
+                            uv(x0 + i, y0 + i),
+                        ],
                         [-1.0, 0.0, 0.0],
                     );
                 }
@@ -218,7 +475,12 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
                     b.quad(
                         mat,
                         [[x1, y0, z1], [x1, y1, z1], [x1, y1, z0], [x1, y0, z0]],
-                        [uv(x1, y0), uv(x1, y1), uv(x1, y1), uv(x1, y0)],
+                        [
+                            uv(x1 - i, y0 + i),
+                            uv(x1 - i, y1 - i),
+                            uv(x1 - i, y1 - i),
+                            uv(x1 - i, y0 + i),
+                        ],
                         [1.0, 0.0, 0.0],
                     );
                 }
@@ -226,7 +488,12 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
                     b.quad(
                         mat,
                         [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]],
-                        [uv(x0, y0), uv(x1, y0), uv(x1, y0), uv(x0, y0)],
+                        [
+                            uv(x0 + i, y0 + i),
+                            uv(x1 - i, y0 + i),
+                            uv(x1 - i, y0 + i),
+                            uv(x0 + i, y0 + i),
+                        ],
                         [0.0, -1.0, 0.0],
                     );
                 }
@@ -234,7 +501,12 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
                     b.quad(
                         mat,
                         [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
-                        [uv(x0, y1), uv(x1, y1), uv(x1, y1), uv(x0, y1)],
+                        [
+                            uv(x0 + i, y1 - i),
+                            uv(x1 - i, y1 - i),
+                            uv(x1 - i, y1 - i),
+                            uv(x0 + i, y1 - i),
+                        ],
                         [0.0, 1.0, 0.0],
                     );
                 }
@@ -248,19 +520,19 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
     } else {
         0
     };
-    let bevel_cells = (bevel as f64 / cell).round() as usize;
+    let bevel_cells = (bevel as f64 / sil.cell).round() as usize;
     let mut front_mask = mask.clone();
     if segments > 0 && bevel_cells > 0 {
         for i in 0..segments {
             // Erosion decreases from bevel_cells to ~0.
             let erode_steps = bevel_cells * (segments - i) / segments;
-            let slab = erode(&mask, gw, gh, erode_steps);
+            let slab = erode(mask, gw, gh, erode_steps);
             if i == 0 {
                 front_mask = slab.clone();
             }
             let z0 = -bevel + bevel * i as f32 / segments as f32;
             let z1 = -bevel + bevel * (i + 1) as f32 / segments as f32;
-            slab_walls(&mut b, &slab, z0, z1, 1);
+            slab_walls(&mut b, &slab, z0, z1, 1, 0.0);
             // Terrace ring: cells appearing in the next slab but
             // not this one get a front-facing quad at z1 so the
             // step has no see-through gap.
@@ -268,7 +540,7 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
             let next = if i + 1 == segments {
                 mask.clone()
             } else {
-                erode(&mask, gw, gh, next_steps)
+                erode(mask, gw, gh, next_steps)
             };
             for gy in 0..gh {
                 for gx in 0..gw {
@@ -307,7 +579,7 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
 
     // Main side walls + back cap.
     if depth > 0.5 {
-        slab_walls(&mut b, &mask, 0.0, depth, 2);
+        slab_walls(&mut b, mask, 0.0, depth, 2, inset);
     }
     for gy in 0..gh {
         for gx in 0..gw {
@@ -317,28 +589,40 @@ pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> Model
             let (x0, y0) = (gx as f32 * cell_f, gy as f32 * cell_f);
             let (x1, y1) = (x0 + cell_f, y0 + cell_f);
             // Back cap faces +z; UV mirrored so artwork reads
-            // correctly from behind when front texture is on.
+            // correctly from behind in Source back mode.
             b.quad(
                 3,
                 [[x1, y0, depth], [x0, y0, depth], [x0, y1, depth], [x1, y1, depth]],
-                [uv(x1, y0), uv(x0, y0), uv(x0, y1), uv(x1, y1)],
+                [uv(sw - x1, y0), uv(sw - x0, y0), uv(sw - x0, y1), uv(sw - x1, y1)],
                 [0.0, 0.0, 1.0],
             );
         }
     }
 
-    b.finish(materials, textures)
+    let (meshes, lo, hi) = b.finish();
+    Geometry {
+        meshes,
+        materials: mats,
+        bounds_min: lo,
+        bounds_max: hi,
+        needs_texture,
+    }
 }
 
-// ---------- scene cache ----------
+// ---------- caches ----------
 //
-// Building the mesh + front texture every frame would dominate
-// preview cost; cache per thread keyed by source identity and
-// the evaluated extrusion parameters (keyframed depth/bevel
-// simply miss while they move).
+// Two levels, both thread-local:
+// - scene cache keyed by source-frame identity + params, so
+//   a still image layer reuses mesh *and* texture;
+// - geometry cache keyed by (alpha-mask hash, params), so a
+//   playing video reuses the mesh while its alpha shape is
+//   unchanged and only the texture is refreshed. Keyframed
+//   depth/bevel simply miss while they move.
 
 thread_local! {
-    static EXTRUDE_CACHE: std::cell::RefCell<Vec<(usize, u64, std::sync::Weak<Frame>, Arc<ModelScene>)>> =
+    static SCENE_CACHE: std::cell::RefCell<Vec<(usize, u64, std::sync::Weak<Frame>, Arc<ModelScene>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static GEOMETRY_CACHE: std::cell::RefCell<Vec<(u64, Arc<Geometry>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -354,6 +638,8 @@ fn params_hash(data: &ExtrusionData, t: f64) -> u64 {
     mix(data.detail.to_bits());
     mix(data.threshold.to_bits());
     mix(data.front_texture as u64);
+    mix(data.side_mode as u64);
+    mix(data.back_mode as u64);
     for m in [&data.front, &data.side, &data.bevel_material] {
         for c in m.color {
             mix(c.to_bits());
@@ -364,10 +650,86 @@ fn params_hash(data: &ExtrusionData, t: f64) -> u64 {
     h
 }
 
+fn geometry(src: &Frame, sil: &Silhouette, data: &ExtrusionData, t: f64) -> Arc<Geometry> {
+    let key = silhouette_hash(src, &sil) ^ params_hash(data, t).rotate_left(23);
+    let hit = GEOMETRY_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, g)| g.clone())
+    });
+    if let Some(g) = hit {
+        return g;
+    }
+    let g = Arc::new(build_geometry(src, sil, data, t));
+    GEOMETRY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 24 {
+            cache.clear();
+        }
+        cache.push((key, g.clone()));
+    });
+    g
+}
+
+fn assemble(src: &Frame, geo: &Geometry, rgba: Vec<u8>) -> ModelScene {
+    let textures = if geo.needs_texture {
+        vec![ModelTexture {
+            width: src.width,
+            height: src.height,
+            rgba,
+        }]
+    } else {
+        Vec::new()
+    };
+    ModelScene {
+        meshes: geo.meshes.clone(),
+        materials: geo.materials.clone(),
+        textures,
+        nodes: vec![ModelNode::default()],
+        bounds_min: geo.bounds_min,
+        bounds_max: geo.bounds_max,
+        ..Default::default()
+    }
+}
+
+/// Build the extruded scene for a source frame at time `t`
+/// (depth/bevel evaluated from their Properties). Geometry
+/// comes from the alpha-hash cache when possible.
+pub fn build_extrusion_scene(src: &Frame, data: &ExtrusionData, t: f64) -> ModelScene {
+    // One pass over the source pixels: opaque check (slab
+    // fast path) fused with the f32 -> RGBA8 texture
+    // conversion, so a playing video does not stream the
+    // frame through memory twice.
+    let needs_texture = data.front_texture
+        || data.side_mode == ExtrudeSideMode::EdgeStretch
+        || data.back_mode == ExtrudeBackMode::Source;
+    let mut opaque = true;
+    let mut rgba: Vec<u8> = Vec::new();
+    if needs_texture {
+        rgba = vec![0u8; src.px.len()];
+        for (dst, px) in rgba.chunks_exact_mut(4).zip(src.px.chunks_exact(4)) {
+            if px[3] < 0.999 {
+                opaque = false;
+            }
+            dst[0] = (px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[1] = (px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[2] = (px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst[3] = (px[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    } else {
+        opaque = src.px.chunks_exact(4).all(|p| p[3] >= 0.999);
+    }
+    let sil = silhouette(src, data, opaque);
+    let geo = geometry(src, &sil, data, t);
+    assemble(src, &geo, rgba)
+}
+
 pub fn extrusion_scene(src: &Arc<Frame>, data: &ExtrusionData, t: f64) -> Arc<ModelScene> {
     let ptr = Arc::as_ptr(src) as usize;
     let hash = params_hash(data, t);
-    let hit = EXTRUDE_CACHE.with(|cache| {
+    let hit = SCENE_CACHE.with(|cache| {
         cache.borrow().iter().find_map(|(p, hh, weak, scene)| {
             if *p == ptr && *hh == hash {
                 if let Some(alive) = weak.upgrade() {
@@ -383,7 +745,7 @@ pub fn extrusion_scene(src: &Arc<Frame>, data: &ExtrusionData, t: f64) -> Arc<Mo
         return scene;
     }
     let scene = Arc::new(build_extrusion_scene(src, data, t));
-    EXTRUDE_CACHE.with(|cache| {
+    SCENE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.retain(|(_, _, weak, _)| weak.strong_count() > 0);
         if cache.len() >= 16 {
