@@ -22,7 +22,7 @@ fn cube_scene(metallic: f32, roughness: f32) -> ModelScene {
     }
     ModelScene {
         meshes: vec![ModelMesh {
-            name: "cube".into(), vertices, indices, material: 0, node: 0, skin: None,
+            name: "cube".into(), vertices: vertices.into(), indices: indices.into(), material: 0, node: 0, skin: None,
         }],
         materials: vec![ModelMaterial {
             base_color: [1.0, 1.0, 1.0, 1.0], metallic, roughness,
