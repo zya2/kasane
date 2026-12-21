@@ -767,15 +767,49 @@ impl App {
             });
         });
 
-        // True extrusion (logo): alpha silhouette -> 3D mesh.
-        ui.collapsing("押し出しロゴ（本物3D）", |ui| {
+        // True extrusion: alpha silhouette -> 3D mesh. Works
+        // for text / shape logos and for image / video /
+        // precomp layers (thick card, v0.11).
+        egui::CollapsingHeader::new("押し出し（厚み・本物3D）")
+            .default_open(self.extrude_inspector_open)
+            .show(ui, |ui| {
             let ex = &layer.extrusion;
             let mut enabled = ex.enabled;
             if ui.checkbox(&mut enabled, "有効（輪郭を3Dメッシュ化）").changed() {
+                let kind_is_picture = matches!(
+                    layer.kind,
+                    LayerKind::Image { .. } | LayerKind::Video { .. } | LayerKind::Comp { .. }
+                );
                 self.edit_layer(layer_id, |l| {
                     l.extrusion.enabled = enabled;
                     if enabled {
                         l.is_3d = true;
+                        // First enable on a picture layer with
+                        // untouched logo defaults: switch to
+                        // card defaults (source front, edge-
+                        // stretch sides, source back, matte
+                        // finish) so a photo/video gets a
+                        // sensible thickness in one click.
+                        let untouched = l.extrusion.front
+                            == ExtrudeMaterial { color: [1.0, 0.85, 0.1, 1.0], metallic: 0.35, roughness: 0.32 }
+                            && l.extrusion.side
+                                == ExtrudeMaterial { color: [0.72, 0.48, 0.04, 1.0], metallic: 0.55, roughness: 0.38 }
+                            && l.extrusion.bevel_material
+                                == ExtrudeMaterial { color: [1.0, 0.93, 0.45, 1.0], metallic: 0.7, roughness: 0.22 }
+                            && l.extrusion.side_mode == ExtrudeSideMode::Material
+                            && l.extrusion.back_mode == ExtrudeBackMode::SideMaterial;
+                        if kind_is_picture && untouched {
+                            l.extrusion.front_texture = true;
+                            l.extrusion.front.metallic = 0.0;
+                            l.extrusion.front.roughness = 0.5;
+                            l.extrusion.side_mode = ExtrudeSideMode::EdgeStretch;
+                            l.extrusion.side.metallic = 0.05;
+                            l.extrusion.side.roughness = 0.6;
+                            l.extrusion.back_mode = ExtrudeBackMode::Source;
+                            l.extrusion.bevel_material.color = [0.92, 0.92, 0.94, 1.0];
+                            l.extrusion.bevel_material.metallic = 0.1;
+                            l.extrusion.bevel_material.roughness = 0.4;
+                        }
                     }
                 });
             }
@@ -816,10 +850,45 @@ impl App {
                         self.edit_layer(layer_id, |l| l.extrusion.threshold = threshold);
                     }
                 });
-                let mut front_texture = ex.front_texture;
-                if ui.checkbox(&mut front_texture, "前面に素材テクスチャ").changed() {
-                    self.edit_layer(layer_id, |l| l.extrusion.front_texture = front_texture);
-                }
+                // Face modes (v0.11): front source/material,
+                // side material/edge-stretch, back source/etc.
+                ui.horizontal(|ui| {
+                    ui.label("前面");
+                    if ui.selectable_label(ex.front_texture, "ソース映像").clicked() {
+                        self.edit_layer(layer_id, |l| l.extrusion.front_texture = true);
+                    }
+                    if ui.selectable_label(!ex.front_texture, "マテリアル色").clicked() {
+                        self.edit_layer(layer_id, |l| l.extrusion.front_texture = false);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("側面");
+                    if ui
+                        .selectable_label(ex.side_mode == ExtrudeSideMode::EdgeStretch, "縁引き伸ばし")
+                        .on_hover_text("輪郭の縁の色を奥行き方向へ引き伸ばす（厚いカードの切り口）")
+                        .clicked()
+                    {
+                        self.edit_layer(layer_id, |l| l.extrusion.side_mode = ExtrudeSideMode::EdgeStretch);
+                    }
+                    if ui
+                        .selectable_label(ex.side_mode == ExtrudeSideMode::Material, "マテリアル色")
+                        .clicked()
+                    {
+                        self.edit_layer(layer_id, |l| l.extrusion.side_mode = ExtrudeSideMode::Material);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("背面");
+                    for (mode, label) in [
+                        (ExtrudeBackMode::Source, "ソース映像"),
+                        (ExtrudeBackMode::SideMaterial, "側面マテリアル"),
+                        (ExtrudeBackMode::FrontMaterial, "前面マテリアル"),
+                    ] {
+                        if ui.selectable_label(ex.back_mode == mode, label).clicked() {
+                            self.edit_layer(layer_id, |l| l.extrusion.back_mode = mode);
+                        }
+                    }
+                });
                 for (slot, label) in [(0usize, "前面"), (1, "側面"), (2, "ベベル")] {
                     let mat = match slot {
                         0 => ex.front,
@@ -921,7 +990,7 @@ impl App {
                         self.edit_layer(layer_id, |l| l.extrusion.reflection.set_value_at(t, reflection));
                     }
                 });
-                ui.label(egui::RichText::new("深度・ベベルはタイムライン「押し出しロゴ」でキーフレーム可。影はマテリアル欄で").small().color(TEXT_DIM));
+                ui.label(egui::RichText::new("画像・動画・プリコンポーズも厚くできます（不透明素材は矩形スラブ）。深度・ベベルはタイムライン「押し出し（厚み）」でキーフレーム可。影はマテリアル欄で").small().color(TEXT_DIM));
             }
         });
 

@@ -363,6 +363,9 @@ pub struct App {
     // --- v0.9: cloth simulation ---
     pub cloth_pin_mode: bool,
     pub show_cloth_wire: bool,
+    /// Verification-screenshot flag: start with the extrusion
+    /// inspector section expanded.
+    pub extrude_inspector_open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -548,6 +551,7 @@ impl App {
             roto_painting: None,
             cloth_pin_mode: false,
             show_cloth_wire: false,
+            extrude_inspector_open: false,
         }
     }
 
@@ -1132,6 +1136,37 @@ impl App {
                 self.unsaved = false;
                 self.last_autosave = Instant::now();
                 self.status = "v0.10デモを開きました（布の制限修正。自己衝突・配列位相・距離霞み）".into();
+            }
+            Err(e) => self.status = format!("デモ生成に失敗: {e}"),
+        }
+    }
+
+    pub fn open_demo_v11(&mut self) {
+        let dir = std::env::temp_dir().join("kasane-demo-v11");
+        let tools = match self.tools.clone() {
+            Some(t) => t,
+            None => {
+                self.status = "v0.11デモ生成にはFFmpegが必要です".into();
+                return;
+            }
+        };
+        match kasane_media::demo_v11::build_demo_v11(&dir, &tools) {
+            Ok((project, path)) => {
+                self.comp_id = project.active_comp.or_else(|| project.compositions.first().map(|c| c.id)).unwrap_or(0);
+                self.editor = Editor::new(project);
+                self.project_path = Some(path);
+                self.playhead = 24.0;
+                self.selected_layer = self.editor.project.comp(self.comp_id)
+                    .and_then(|c| c.layers.iter().find(|l| l.name.starts_with("写真カード")).map(|l| l.id));
+                self.show_cloth_wire = false;
+                self.provider.clear_caches();
+                self.waveform_cache.clear();
+                self.reset_footage_state();
+                self.preview_scale = 0.5;
+                self.mark_dirty();
+                self.unsaved = false;
+                self.last_autosave = Instant::now();
+                self.status = "v0.11デモを開きました（画像・動画に厚み。写真カード／切り抜き／動画スラブ）".into();
             }
             Err(e) => self.status = format!("デモ生成に失敗: {e}"),
         }
