@@ -304,12 +304,12 @@ fn glb_triangle_material_skin_animation() {
     assert_eq!(mesh.name, "tri");
     assert_eq!(mesh.node, 1);
     assert_eq!(mesh.skin, Some(0));
-    assert_eq!(mesh.indices, vec![0, 2, 1]); // winding flipped
+    assert_eq!(&*mesh.indices, &[0, 2, 1]); // winding flipped
     assert!(approx3(mesh.vertices[0].position, [0.0, 0.0, 0.0]));
     assert!(approx3(mesh.vertices[1].position, [2.0, 0.0, 0.0]));
     assert!(approx3(mesh.vertices[2].position, [0.0, -3.0, 0.0])); // y flipped
                                                                    // No NORMAL attribute: computed, source +z -> Kasane -z.
-    for v in &mesh.vertices {
+    for v in mesh.vertices.iter() {
         assert!(approx3(v.normal, [0.0, 0.0, -1.0]), "normal {:?}", v.normal);
         assert_eq!(v.joints, [0, 0, 0, 0]);
         assert!(approx(v.weights[0], 1.0));
@@ -445,7 +445,7 @@ fn gltf_external_missing_texture_and_warnings() {
     assert_eq!(scene.meshes.len(), 1); // line primitive skipped
     assert_eq!(scene.triangle_count(), 1); // invalid tri dropped
     let mesh = &scene.meshes[0];
-    for v in &mesh.vertices {
+    for v in mesh.vertices.iter() {
         assert!(approx3(v.normal, [0.0, 0.0, -1.0]));
     }
     // Matrix node decomposed + converted: T(1,-2,-3), scale 2.
@@ -551,7 +551,7 @@ fn obj_mtl_textures_colors_and_missing() {
         .iter()
         .any(|v| v.color == [1.0, 0.0, 0.0, 1.0]));
     assert!(first.vertices.iter().any(|v| v.uv == [0.0, 1.0])); // vt (0,0) -> v=1
-    for v in &first.vertices {
+    for v in first.vertices.iter() {
         assert!(approx3(v.normal, [0.0, 0.0, -1.0]), "{:?}", v.normal);
     }
 }
@@ -611,9 +611,9 @@ fn stl_binary() {
     assert_eq!(scene.triangle_count(), 1);
     assert_eq!(scene.meshes.len(), 1);
     let mesh = &scene.meshes[0];
-    assert_eq!(mesh.indices, vec![0, 2, 1]);
+    assert_eq!(&*mesh.indices, &[0, 2, 1]);
     assert!(approx3(mesh.vertices[2].position, [0.0, -1.0, 0.0]));
-    for v in &mesh.vertices {
+    for v in mesh.vertices.iter() {
         assert!(approx3(v.normal, [0.0, 0.0, -1.0]));
     }
     assert!(approx3(scene.bounds_min, [0.0, -1.0, 0.0]));
