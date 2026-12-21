@@ -80,8 +80,11 @@ impl Default for ModelMaterial {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMesh {
     pub name: String,
-    pub vertices: Vec<ModelVertex>,
-    pub indices: Vec<u32>,
+    /// Arc-shared so a cached extrusion geometry can be
+    /// re-skinned with a fresh video frame texture without
+    /// copying vertices (v0.11).
+    pub vertices: std::sync::Arc<[ModelVertex]>,
+    pub indices: std::sync::Arc<[u32]>,
     pub material: usize,
     /// Owning scene node (its transform applies to the mesh).
     pub node: usize,

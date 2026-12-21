@@ -296,11 +296,43 @@ impl Default for ExtrudeMaterial {
     }
 }
 
-/// True 3D extrusion of a flat layer (text / shape / image
-/// alpha): the alpha silhouette is meshed into front, bevel,
+/// How the side walls of an extruded layer are coloured
+/// (v0.11: thickness for 2D images / video).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExtrudeSideMode {
+    /// Flat side material colour (pre-v0.11 behaviour).
+    #[default]
+    Material,
+    /// Edge stretch: the silhouette-edge pixels of the source
+    /// artwork are stretched along the depth, like the cut
+    /// edge of a thick card / sticker. Metallic / roughness
+    /// of the side material still apply on top.
+    EdgeStretch,
+}
+
+/// How the back cap of an extruded layer is coloured (v0.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExtrudeBackMode {
+    /// Side material colour (pre-v0.11 behaviour).
+    #[default]
+    SideMaterial,
+    /// Source artwork, mirrored in UV so it reads correctly
+    /// when the card is seen from behind (like printing the
+    /// same picture on the back of a card).
+    Source,
+    /// Front material colour (no texture).
+    FrontMaterial,
+}
+
+/// True 3D extrusion of a flat layer (text / shape / image /
+/// video): the alpha silhouette is meshed into front, bevel,
 /// side and back faces with separate PBR materials, lit and
 /// shadowed like a model layer, with environment (video)
-/// reflection. Not the 2D offset "Extrude" effect.
+/// reflection. The front face can carry the layer artwork
+/// itself (`front_texture`, the "source" front mode), the
+/// side walls can stretch the artwork's edge pixels
+/// (`side_mode`), so a photo or a playing video becomes a
+/// thick card. Not the 2D offset "Extrude" effect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtrusionData {
     #[serde(default)]
@@ -321,9 +353,18 @@ pub struct ExtrusionData {
     /// Alpha threshold for the silhouette (0..1).
     #[serde(default = "extrude_threshold_default")]
     pub threshold: f64,
-    /// Front face uses the layer artwork as texture.
+    /// Front face mode: true = source artwork texture
+    /// (image / video picture on the front, metallic /
+    /// roughness / environment reflection still apply on
+    /// top); false = flat front material colour.
     #[serde(default = "default_true")]
     pub front_texture: bool,
+    /// Side wall mode (v0.11; default keeps pre-v0.11 look).
+    #[serde(default)]
+    pub side_mode: ExtrudeSideMode,
+    /// Back cap mode (v0.11; default keeps pre-v0.11 look).
+    #[serde(default)]
+    pub back_mode: ExtrudeBackMode,
     #[serde(default)]
     pub front: ExtrudeMaterial,
     #[serde(default = "extrude_side_default")]
@@ -367,6 +408,8 @@ impl Default for ExtrusionData {
             detail: extrude_detail_default(),
             threshold: extrude_threshold_default(),
             front_texture: true,
+            side_mode: ExtrudeSideMode::Material,
+            back_mode: ExtrudeBackMode::SideMaterial,
             front: ExtrudeMaterial::default(),
             side: extrude_side_default(),
             bevel_material: extrude_bevel_mat_default(),
@@ -2169,7 +2212,7 @@ impl Layer {
         }
         if self.extrusion.enabled {
             groups.push((
-                "押し出しロゴ",
+                "押し出し（厚み）",
                 vec![PropPath::ExtrudeDepth, PropPath::ExtrudeBevel],
             ));
         }
