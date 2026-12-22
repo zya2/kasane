@@ -1,5 +1,7 @@
 # Kasane（かさね）
 
+<img src="assets/logo.png" alt="Kasane logo" width="128">
+
 After Effects代替の自作ソフト。Premiere代替の [Kirihari](https://github.com/zya2/kirihari) ではできない
 **2.5D編集**（平面素材を3D空間に配置してカメラを動かす）とモーショングラフィックスを担当する姉妹ソフト。
 
