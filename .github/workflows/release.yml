@@ -15,11 +15,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release exe
-        run: cargo build --release -p kasane-app
-      - name: Download FFmpeg (gyan.dev essentials build)
+        run: cargo build --release --locked -p kasane-app
+      - name: Download FFmpeg (gyan.dev essentials build, pinned)
         shell: pwsh
+        env:
+          FFMPEG_VERSION: "9.1"
+          FFMPEG_SHA256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
         run: |
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-$env:FFMPEG_VERSION-essentials_build.zip" -OutFile ffmpeg.zip
+          $actual = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:FFMPEG_SHA256) { throw "FFmpeg sha256 mismatch: $actual" }
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
           $bin = Get-ChildItem -Recurse -Directory ffmpeg-extract | Where-Object Name -eq "bin" | Select-Object -First 1
           Copy-Item "$($bin.FullName)\ffmpeg.exe" .
