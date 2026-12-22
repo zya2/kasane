@@ -895,10 +895,20 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    let icon = image::load_from_memory(include_bytes!("../../../assets/logo.png"))
+        .expect("bundled logo png")
+        .resize(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (icon_w, icon_h) = icon.dimensions();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Kasane（かさね） v{}", env!("CARGO_PKG_VERSION")))
-            .with_inner_size([1600.0, 950.0]),
+            .with_inner_size([1600.0, 950.0])
+            .with_icon(egui::IconData {
+                rgba: icon.into_raw(),
+                width: icon_w,
+                height: icon_h,
+            }),
         ..Default::default()
     };
     eframe::run_native(
