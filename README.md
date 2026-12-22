@@ -10,7 +10,7 @@ Rust + egui/eframe + FFmpeg。Windows単体exe、GUI完結、CMD窓は出ませ�
 ## ダウンロード
 
 [GitHub Releases](https://github.com/zya2/kasane/releases) から
-`kasane-v0.11.0-windows.zip`（FFmpeg同梱）をダウンロードして解凍し、
+`kasane-v0.11.1-windows.zip`（FFmpeg同梱）をダウンロードして解凍し、
 `kasane.exe` をダブルクリックしてください。
 
 ## できること（v0.11）
