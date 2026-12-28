@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.11.2 (2026-12-28)
+
+週次依存更新チェックによるパッチリリース。機能変更なし。
+
+- **Rustクレート（互換範囲内、Cargo.lock更新）**: async-trait 0.1.92→0.1.95、
+  cc 1.15.0→1.16.0、clipboard-win 5.5.0→5.5.1、error-code 3.4.0→3.4.1、
+  flate2 1.1.11→1.2.0、js-sys / web-sys 0.3.107→0.3.108、
+  libc 0.2.191→0.2.192、ordered-stream 0.2.0→0.2.1、
+  proc-macro2 1.0.107→1.0.113、pxfm 0.2.2→0.2.4、rustix 1.1.6→1.1.7、
+  syn 3.0.10→3.0.12、thiserror / thiserror-impl 2.0.21→2.0.26、
+  tokio 1.54.2→1.55.1、wasm-bindgen系 0.2.130→0.2.131
+  （wasm-bindgen-futures 0.4.80→0.4.81）、webbrowser 1.2.8→1.2.9、
+  zune-core 0.5.5→0.5.6、zune-jpeg 0.5.17→0.5.19
+  （新規に adler32furious 0.1.2、sirocco 0.4.3 が間接依存に追加）
+- **直接依存**: eframe/egui 0.29.1、gltf 1.4.1、tobj 4.0.5、stl_io 0.11.1、
+  image 0.25.10、serde 1.0.230、serde_json 1.0.157、ab_glyph 0.2.33、
+  fontdb 0.23.0、cpal 0.15.3、rfd 0.14.1 はいずれも互換更新なし。
+  eframe/egui 0.38.1、cpal 0.18.2、rfd 0.18.0、fontdb 0.24.0 は
+  破壊的更新のため今回は見送り
+- **同梱FFmpeg**: gyan.dev essentials 9.1 のまま（新リリースなし、
+  sha256固定も変更なし）
+- **GitHub Actions**: actions/checkout v4、actions/upload-artifact v4、
+  softprops/action-gh-release v2、dtolnay/rust-toolchain@stable、
+  ランナー ubuntu-22.04 固定は変更なし
+
 ## v0.11.1 (2026-12-23)
 
 ロゴ決定と依存固定のパッチリリース。機能変更なし。
